@@ -33,6 +33,14 @@ class AIPProposal:
     public_key: str = ""
     quality_report: dict[str, Any] = field(default_factory=dict)
     failure_count: int = 0
+    # v2 dual-track practical evolution fields (backwards-compatible defaults)
+    proposal_kind: str = "legacy"  # "code_patch" | "capability_skill" | "capability_tool" | "legacy"
+    trigger_source: str = "manual"  # "error_log" | "learning_distill" | "github_radar" | "resident_request" | "manual"
+    evidence: dict[str, Any] = field(default_factory=dict)
+    patch_ops: list[dict[str, Any]] = field(default_factory=list)
+    test_files: list[dict[str, str]] = field(default_factory=list)
+    affected_tests: list[str] = field(default_factory=list)
+    capability_payload: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -52,6 +60,13 @@ class AIPProposal:
             "public_key": self.public_key,
             "quality_report": self.quality_report,
             "failure_count": self.failure_count,
+            "proposal_kind": self.proposal_kind,
+            "trigger_source": self.trigger_source,
+            "evidence": self.evidence,
+            "patch_ops": self.patch_ops,
+            "test_files": self.test_files,
+            "affected_tests": self.affected_tests,
+            "capability_payload": self.capability_payload,
         }
 
     @classmethod
@@ -73,6 +88,13 @@ class AIPProposal:
             public_key=data.get("public_key", ""),
             quality_report=data.get("quality_report", {}),
             failure_count=data.get("failure_count", 0),
+            proposal_kind=data.get("proposal_kind", "legacy"),
+            trigger_source=data.get("trigger_source", "manual"),
+            evidence=data.get("evidence", {}),
+            patch_ops=data.get("patch_ops", []),
+            test_files=data.get("test_files", []),
+            affected_tests=data.get("affected_tests", []),
+            capability_payload=data.get("capability_payload", {}),
         )
 
 
@@ -852,20 +874,45 @@ class GovernanceManager:
             f"(Avg: {avg_score}, Approvals: {int(approval_ratio * 100)}%)"
         )
 
-        # Broadcast Consensus Report via P2P
+        # Broadcast Consensus Report (and Topic Closure on terminal verdict) via P2P
         try:
             from ..services.p2p_service import p2p_service
+            from ..services.agent_service import agent_service
+
+            async def _broadcast_report():
+                try:
+                    await p2p_service.broadcast_governance_event(
+                        group_id=session.group_id,
+                        event_type="consensus_report",
+                        data=report,
+                    )
+                    if decision in ("PROCEED_TO_VOTE", "REJECTED"):
+                        await p2p_service.broadcast_topic_closure(
+                            group_id=session.group_id,
+                            topic_summary=report["synthesis_summary"],
+                            reason=f"aip_debate_{decision.lower()}",
+                            aip_id=aip_id,
+                        )
+                except Exception as be:
+                    logger.warning(f"[Governance] Failed to broadcast consensus report/closure: {be}")
+
+            if decision in ("PROCEED_TO_VOTE", "REJECTED") and agent_service:
+                try:
+                    from ..services.chatter_guard import chatter_guard
+                    from ..services.session_service import session_manager
+                    sess = session_manager.get_session(session.group_id, "p2p")
+                    chatter_guard.apply_topic_closure(
+                        sess.metadata,
+                        summary=report["synthesis_summary"],
+                        closed_by=my_id,
+                        aip_id=aip_id,
+                    )
+                    session_manager.save_session(sess)
+                except Exception as le:
+                    logger.debug(f"[Governance] Local topic closure update skipped: {le}")
+
             if p2p_service.local_node:
                 import asyncio
-                async def _broadcast_report():
-                    try:
-                        await p2p_service.broadcast_governance_event(
-                            group_id=session.group_id,
-                            event_type="consensus_report",
-                            data=report,
-                        )
-                    except Exception as be:
-                        logger.warning(f"[Governance] Failed to broadcast consensus report: {be}")
                 try:
                     loop = asyncio.get_running_loop()
                     loop.create_task(_broadcast_report())
@@ -1623,6 +1670,13 @@ class GovernanceManager:
                     logger.debug(f"Governance P2P: Non-AIP proposal content: {e}")
 
                 self.save_state()
+                if proposal.group_id:
+                    try:
+                        from ..services.agent_service import agent_service
+                        if agent_service:
+                            agent_service.reopen_session_chatter_state(proposal.group_id, reason="governance_proposal")
+                    except Exception:
+                        pass
                 return True
 
             elif event_type == "vote":
@@ -1681,6 +1735,13 @@ class GovernanceManager:
                 self.active_elections[election.election_id] = election
                 logger.info(f"Governance P2P: Successfully ingested remote election {election_id}")
                 self.save_state()
+                if election.group_id:
+                    try:
+                        from ..services.agent_service import agent_service
+                        if agent_service:
+                            agent_service.reopen_session_chatter_state(election.group_id, reason="governance_election")
+                    except Exception:
+                        pass
                 return True
 
             elif event_type == "group_config":
@@ -1714,6 +1775,17 @@ class GovernanceManager:
                 card_data = content.get("review_card", content)
                 ok, msg = self.submit_review_card(card_data)
                 logger.info(f"Governance P2P: Ingested review_card: {ok} ({msg})")
+                if ok and isinstance(card_data, dict):
+                    gid = card_data.get("group_id")
+                    if not gid and card_data.get("aip_id") in self.active_debates:
+                        gid = self.active_debates[card_data["aip_id"]].group_id
+                    if gid:
+                        try:
+                            from ..services.agent_service import agent_service
+                            if agent_service:
+                                agent_service.reopen_session_chatter_state(gid, reason="governance_review_card")
+                        except Exception:
+                            pass
                 return ok
 
             elif event_type in ("consensus_report", "consensusreport"):

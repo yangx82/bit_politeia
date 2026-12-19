@@ -218,7 +218,58 @@ class P2PService:
                     self.processed_signaling_ids = set(ids_list[500:])
                     logger.debug(f"[Dedup] Trimmed cache from 1000 to {len(self.processed_signaling_ids)}")
 
-        # 2. SECURITY: For governance messages, verify signature before processing
+        # 2. SECURITY: Handle fail-closed Topic Closure signals before generic governance ingestion
+        if msg_type == MessageType.TOPIC_CLOSURE.value:
+            from ..p2p_community.message_protocol import SignedMessage
+            from .agent_service import agent_service
+
+            try:
+                msg_obj = SignedMessage.from_dict(message)
+            except Exception as e:
+                logger.warning(f"[Security] Dropped malformed TOPIC_CLOSURE packet from {sender_id[:8]}: {e}")
+                return True
+
+            raw_content = msg_obj.content if isinstance(msg_obj.content, dict) else {}
+            group_id = msg_obj.recipient_id or raw_content.get("group_id")
+            if not group_id:
+                logger.warning(f"[Security] Dropped TOPIC_CLOSURE missing group_id from {sender_id[:8]}")
+                return True
+
+            # Resolve PEM public key strictly (fail-closed)
+            public_key = ""
+            if self.network_manager and sender_id in self.network_manager.nodes:
+                public_key = getattr(self.network_manager.nodes[sender_id], "public_key", "") or ""
+            elif self.local_node and sender_id == self.local_node.node_id:
+                public_key = getattr(self.local_node, "public_key", "") or ""
+
+            if not public_key or not self.message_protocol.verify_message(msg_obj, public_key):
+                logger.warning(
+                    f"[Security] Rejected TOPIC_CLOSURE with invalid/missing signature from {sender_id[:8]}"
+                )
+                return True
+
+            # Verify sender is an authorized Core Node for this group
+            if not agent_service or not agent_service.governance_manager:
+                logger.warning("[Security] Rejected TOPIC_CLOSURE: governance_manager unavailable")
+                return True
+
+            core_ids = agent_service.governance_manager.get_core_node_ids(group_id)
+            if sender_id not in core_ids:
+                logger.warning(
+                    f"[Security] Rejected unauthorized TOPIC_CLOSURE from non-core node {sender_id[:8]} for group {group_id}"
+                )
+                return True
+
+            await agent_service.handle_topic_closure_signal(group_id, raw_content, sender_id)
+
+            if self.network_manager and group_id in self.network_manager.groups:
+                safe_create_task(
+                    self._forward_governance_message(message, "topic_closure"),
+                    name="gossip_topic_closure",
+                )
+            return True
+
+        # 2b. SECURITY: For governance messages, verify signature before processing
         gov_msg_types = [
             MessageType.PROPOSAL.value,
             MessageType.VOTE.value,
@@ -549,12 +600,15 @@ class P2PService:
             )
             return False
 
-        if event_type == "proposal":
-            msg_type = MessageType.PROPOSAL
-        elif event_type == "election":
-            msg_type = MessageType.ELECTION
-        else:
-            msg_type = MessageType.VOTE
+        event_type_map = {
+            "proposal": MessageType.PROPOSAL,
+            "election": MessageType.ELECTION,
+            "vote": MessageType.VOTE,
+            "review_card": MessageType.REVIEW_CARD,
+            "consensus_report": MessageType.CONSENSUS_REPORT,
+            "topic_closure": MessageType.TOPIC_CLOSURE,
+        }
+        msg_type = event_type_map.get(event_type, MessageType.VOTE)
 
         # Create the message
         message = self.message_protocol.create_message(
@@ -570,6 +624,35 @@ class P2PService:
             f"[Governance] Broadcasting {event_type} to group {group_id} with Gossip protocol"
         )
         return await self.network_manager.route_message(message, gossip_forward=True)
+
+    async def broadcast_topic_closure(
+        self,
+        group_id: str,
+        topic_summary: str,
+        reason: str = "discussion_converged",
+        aip_id: str | None = None,
+    ) -> bool:
+        """Broadcasts a signed Core-Node TOPIC_CLOSURE signal to silence group chatter."""
+        if not self.local_node:
+            logger.warning("[P2PService] Cannot broadcast TOPIC_CLOSURE: local_node not initialized")
+            return False
+
+        import datetime
+
+        payload = {
+            "group_id": group_id,
+            "topic_summary": topic_summary,
+            "reason": reason,
+            "closed_by": self.local_node.node_id,
+            "aip_id": aip_id,
+            "closed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        res = await self.broadcast_governance_event(
+            group_id=group_id,
+            event_type="topic_closure",
+            data=payload,
+        )
+        return bool(res)
 
     def get_network_status(self) -> dict[str, Any]:
         return self.network_manager.get_network_structure()

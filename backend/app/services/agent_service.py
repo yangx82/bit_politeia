@@ -214,7 +214,7 @@ class AgentService:
                     replace_existing=True,
                 )
                 if os.getenv("AGENT_AUTO_EVOLUTION_ENABLED", "false").lower() == "true":
-                    interval_hours = int(os.getenv("AGENT_AUTO_EVOLUTION_INTERVAL_HOURS", "24"))
+                    interval_hours = int(os.getenv("AGENT_AUTO_EVOLUTION_INTERVAL_HOURS", "6"))
                     first_run = datetime.now(UTC) + timedelta(seconds=60)
                     self.scheduler.add_job(
                         "app.services.agent_service:run_evolution_watcher_proxy",
@@ -223,6 +223,15 @@ class AgentService:
                         next_run_time=first_run,
                         misfire_grace_time=3600,
                         id="periodic_evolution_watcher_job",
+                        replace_existing=True,
+                    )
+                    self.scheduler.add_job(
+                        "app.services.agent_service:run_github_radar_proxy",
+                        "interval",
+                        days=7,
+                        next_run_time=datetime.now(UTC) + timedelta(minutes=15),
+                        misfire_grace_time=7200,
+                        id="weekly_github_radar_job",
                         replace_existing=True,
                     )
                 self.scheduler.add_job(
@@ -518,9 +527,31 @@ class AgentService:
         cooldown_seconds = int(os.getenv("AGENT_P2P_COOLDOWN_SECONDS", getattr(self, "p2p_cooldown_seconds", 300)))
 
         flushed_count = 0
+        from .chatter_guard import chatter_guard
         for session in sessions_to_check:
             pending_reply = session.metadata.get("pending_reply")
             if not pending_reply:
+                continue
+
+            cg_state = chatter_guard.get_state(session.metadata)
+            if cg_state.get("state") in ("muted", "closed"):
+                session.metadata["pending_reply"] = None
+                session.metadata["pending_reply_at"] = None
+                session_manager.save_session(session)
+                logger.info(
+                    f"[ChatterGuard] Cleared expired pending_reply for {cg_state.get('state')} session {session.entity_id}"
+                )
+                try:
+                    await self.message_bus.publish_outbound(
+                        OutboundMessage(
+                            channel="gateway",
+                            session_id=self._normalize_session_id(session.entity_id),
+                            content=f"🔇 [冷却待发取消] 会话处于 {cg_state.get('state')} 状态，已丢弃过期待发回复：{str(pending_reply)[:160]}",
+                            type="thought",
+                        )
+                    )
+                except Exception:
+                    pass
                 continue
 
             last_reply_iso = session.metadata.get("last_p2p_reply_at")
@@ -765,6 +796,31 @@ class AgentService:
                 
         return False
 
+    def _get_auxiliary_llm(self, max_tokens: int = 512) -> Any:
+        """Resolves the lightweight auxiliary LLM used for message filtering and summaries."""
+        try:
+            if self.context_manager and getattr(self.context_manager, "summarizer_llm", None):
+                return self.context_manager.summarizer_llm
+            aux_url = os.getenv("AUX_MODEL_URL") or getattr(self, "base_url", None) or os.getenv("AGENT_BASE_URL")
+            aux_name = os.getenv("AUX_MODEL_NAME") or getattr(self, "model", None) or os.getenv("AGENT_MODEL", "gpt-4o")
+            aux_key = os.getenv("AUX_MODEL_KEY") or getattr(self, "api_key", None) or os.getenv("AGENT_API_KEY")
+            if aux_url and aux_key:
+                # Disable chain-of-thought reasoning for lightweight aux classification/summaries
+                # (10x faster and avoids exhausting max_tokens on thinking models like Qwen3/4),
+                # while keeping a safe max_tokens floor (>=256) if the backend ignores the flag.
+                return ChatOpenAI(
+                    base_url=aux_url,
+                    api_key=aux_key,
+                    model=aux_name,
+                    temperature=0.0,
+                    request_timeout=30.0,
+                    max_tokens=max(256, int(max_tokens)),
+                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                )
+        except Exception as e:
+            logger.debug(f"Auxiliary LLM initialization skipped: {e}")
+        return None
+
     async def is_pure_acknowledgment(self, content: str) -> bool:
         """Detect if a P2P message is a pure acknowledgment or status confirmation.
         
@@ -786,21 +842,7 @@ class AgentService:
 
         # Try utilizing the auxiliary LLM
         try:
-            llm = None
-            if self.context_manager and getattr(self.context_manager, "summarizer_llm", None):
-                llm = self.context_manager.summarizer_llm
-            else:
-                aux_url = os.getenv("AUX_MODEL_URL", getattr(self, "base_url", None))
-                aux_name = os.getenv("AUX_MODEL_NAME", getattr(self, "model", "gpt-4o"))
-                aux_key = os.getenv("AUX_MODEL_KEY", getattr(self, "api_key", None))
-                if aux_url and aux_key:
-                    llm = ChatOpenAI(
-                        base_url=aux_url,
-                        api_key=aux_key,
-                        model=aux_name,
-                        temperature=0.0,
-                        max_tokens=10,
-                    )
+            llm = self._get_auxiliary_llm(max_tokens=10)
             
             if llm:
                 system_prompt = (
@@ -830,6 +872,241 @@ class AgentService:
 
         # Fallback to rule-based checker
         return self._is_pure_acknowledgment_rules(content)
+
+    def _is_group_session(self, session_id: str, metadata: dict[str, Any] | None = None) -> bool:
+        """Determines whether a P2P session ID corresponds to a multi-agent group."""
+        if metadata and (
+            metadata.get("recipient_type") == "group" or metadata.get("package_type") == "group"
+        ):
+            return True
+        if not session_id:
+            return False
+        sid = str(session_id)
+        if sid.startswith("grp_") or (sid.startswith("L") and "-" in sid) or "group" in sid.lower():
+            return True
+        try:
+            if p2p_service.network_manager and sid in p2p_service.network_manager.groups:
+                return True
+            if p2p_service.local_node and sid in getattr(p2p_service.local_node, "group_ids", set()):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _get_known_node_names(self) -> list[str]:
+        names: list[str] = []
+        if hasattr(self, "name") and self.name:
+            names.append(str(self.name))
+        try:
+            if p2p_service._initialized and p2p_service.network_manager:
+                for node in p2p_service.network_manager.nodes.values():
+                    if getattr(node, "name", None):
+                        names.append(str(node.name))
+        except Exception:
+            pass
+        return names
+
+    def _get_recent_session_messages(
+        self,
+        session_id: str,
+        limit: int = 6,
+        exclude_msg_id: str | None = None,
+    ) -> list[str]:
+        """Collects recent non-suppressed message texts for contextual novelty checks."""
+        norm_sid = self._normalize_session_id(session_id)
+        msgs: list[str] = []
+        for m in self.history:
+            m_sid = getattr(m, "session_id", None)
+            if m_sid not in (session_id, norm_sid):
+                continue
+            if getattr(m, "status", None) == "suppressed":
+                continue
+            if exclude_msg_id and getattr(m, "id", None) == exclude_msg_id:
+                continue
+            content = getattr(m, "content", "")
+            if isinstance(content, dict):
+                content = content.get("text", str(content))
+            content_str = str(content).strip()
+            if content_str:
+                msgs.append(content_str)
+        return msgs[-limit:]
+
+    def reopen_session_chatter_state(self, session_id: str, reason: str = "substantive_activity") -> bool:
+        """Reopens a muted/closed session when a substantive new question/topic/governance event arrives."""
+        if not session_id or session_id == "resident":
+            return False
+        from .chatter_guard import chatter_guard
+
+        session = session_manager.get_session(session_id, "p2p")
+        was_silenced = chatter_guard.record_substantive_activity(session.metadata, reason=reason)
+        session_manager.save_session(session)
+        if was_silenced:
+            logger.info(f"[ChatterGuard] Reopened session '{session_id[:12]}' due to {reason}")
+        return was_silenced
+
+    async def handle_topic_closure_signal(
+        self,
+        group_id: str,
+        payload: dict[str, Any] | None,
+        sender_id: str,
+    ) -> None:
+        """Applies a verified Core-Node TOPIC_CLOSURE signal to silence group confirmation chatter."""
+        from .chatter_guard import chatter_guard
+
+        payload = payload if isinstance(payload, dict) else {}
+        summary = str(payload.get("topic_summary") or payload.get("reason") or "当前议题已结束").strip()
+        aip_id = payload.get("aip_id")
+
+        session = session_manager.get_session(group_id, "p2p")
+        chatter_guard.apply_topic_closure(
+            session.metadata,
+            summary=summary,
+            closed_by=sender_id,
+            aip_id=aip_id,
+        )
+        session.metadata["pending_reply"] = None
+        session.metadata["pending_reply_at"] = None
+        session_manager.save_session(session)
+
+        # Cancel any queued debounce task / backlog for this group
+        norm_gid = self._normalize_session_id(group_id)
+        async with self._pending_p2p_lock:
+            for key in {group_id, norm_gid}:
+                self._pending_p2p_backlog.pop(key, None)
+                self._session_first_arrival.pop(key, None)
+                task = self._debounce_tasks.pop(key, None)
+                if task and not task.done():
+                    task.cancel()
+
+        logger.info(
+            f"[ChatterGuard] Group '{group_id[:12]}' closed by Core Node {sender_id[:8]}: {summary}"
+        )
+        try:
+            await self.message_bus.publish_outbound(
+                OutboundMessage(
+                    channel="gateway",
+                    session_id=norm_gid,
+                    content=(
+                        f"🔒 [议题已关闭] 核心节点 ({sender_id[:8]}) 已宣布当前群议题结束：{summary}。"
+                        "本节点将保持静默，直到出现新提问、@提醒、新议题或居民指令。"
+                    ),
+                    type="thought",
+                )
+            )
+        except Exception as e:
+            logger.debug(f"[ChatterGuard] Failed to emit topic closure thought: {e}")
+
+    async def _maybe_auto_close_group_topic(
+        self,
+        group_id: str,
+        reason: str = "consecutive_low_info",
+    ) -> bool:
+        """If this node is an elected Core Node for `group_id`, broadcast a signed TOPIC_CLOSURE."""
+        if not group_id or not getattr(self, "governance_manager", None):
+            return False
+        if not self.governance_manager.is_core_node(group_id):
+            return False
+
+        from .chatter_guard import chatter_guard
+
+        session = session_manager.get_session(group_id, "p2p")
+        if not chatter_guard.can_auto_close(session.metadata):
+            return False
+
+        recent_msgs = self._get_recent_session_messages(group_id, limit=6)
+        aux_llm = self._get_auxiliary_llm(max_tokens=512)
+        summary = await chatter_guard.generate_closure_summary(recent_msgs, aux_llm=aux_llm)
+
+        cg_state = chatter_guard.get_state(session.metadata)
+        cg_state["last_auto_closure_at"] = datetime.now(UTC).isoformat()
+        session_manager.save_session(session)
+
+        local_id = (
+            p2p_service.local_node.node_id
+            if p2p_service.local_node
+            else (self.governance_manager.node_id or "core_node")
+        )
+        await self.handle_topic_closure_signal(
+            group_id,
+            {"group_id": group_id, "topic_summary": summary, "reason": reason},
+            local_id,
+        )
+
+        try:
+            if p2p_service.local_node:
+                await p2p_service.broadcast_topic_closure(
+                    group_id=group_id,
+                    topic_summary=summary,
+                    reason=reason,
+                )
+        except Exception as e:
+            logger.warning(f"[ChatterGuard] Broadcast TOPIC_CLOSURE failed for {group_id}: {e}")
+
+        return True
+
+    async def _check_inbound_chatter_guard(
+        self,
+        session_id: str,
+        text_content: str,
+        sender_id: str,
+        is_group: bool = False,
+        message_id: str | None = None,
+    ) -> tuple[bool, str]:
+        """
+        Evaluates an inbound P2P/group message against session closure/mute state
+        and consecutive low-info circuit breaker rules.
+        Returns (should_suppress, reason).
+        """
+        if self._is_automated_error_notification(text_content):
+            return True, "automated_error_notification"
+
+        from .chatter_guard import chatter_guard
+
+        session = session_manager.get_session(session_id, "p2p")
+        cg_state = chatter_guard.get_state(session.metadata)
+        current_state = cg_state.get("state", "open")
+        recent_msgs = self._get_recent_session_messages(
+            session_id, limit=6, exclude_msg_id=message_id
+        )
+        known_names = self._get_known_node_names()
+        self_node_id = p2p_service.local_node.node_id if p2p_service.local_node else None
+        self_name = getattr(self, "name", None)
+
+        if current_state in ("muted", "closed"):
+            if chatter_guard.is_substantive_reopen_trigger(
+                text_content,
+                self_name=self_name,
+                self_node_id=self_node_id,
+                pure_ack_checker=self._is_pure_acknowledgment_rules,
+                recent_messages=recent_msgs,
+                known_names=known_names,
+            ):
+                chatter_guard.record_substantive_activity(
+                    session.metadata, reason="inbound_substantive_trigger"
+                )
+                session_manager.save_session(session)
+                logger.info(
+                    f"[ChatterGuard] Reopened {current_state} session '{session_id[:12]}' on substantive message from {str(sender_id)[:8]}"
+                )
+                return False, "reopened"
+
+            return True, f"session_{current_state}"
+
+        is_low_info = (
+            await self.is_pure_acknowledgment(text_content)
+            or chatter_guard.is_gratitude_or_signoff_rules(text_content, known_names=known_names)
+            or chatter_guard.is_polite_recap_rules(text_content, recent_msgs)
+        )
+        if is_low_info:
+            just_muted, should_auto_close = chatter_guard.record_low_info(session.metadata)
+            session_manager.save_session(session)
+            if just_muted and should_auto_close and is_group:
+                await self._maybe_auto_close_group_topic(session_id, reason="consecutive_low_info")
+            return True, "low_info_muted" if just_muted else "low_info_ack"
+
+        chatter_guard.record_substantive_activity(session.metadata)
+        session_manager.save_session(session)
+        return False, "substantive"
 
     async def configure_agent(
         self,
@@ -2188,16 +2465,29 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
                 )
                 return
 
-            if await self.is_pure_acknowledgment(text_content):
+            is_grp_session = self._is_group_session(raw_session_id, msg.metadata)
+            should_suppress, suppress_reason = await self._check_inbound_chatter_guard(
+                raw_session_id,
+                text_content,
+                msg.sender_id,
+                is_group=is_grp_session,
+                message_id=user_msg_id,
+            )
+            if should_suppress:
                 logger.info(
-                    f"Loop prevention (Bus): message from {msg.sender_id} is a pure acknowledgment/status confirmation. Storing in history without triggering LLM pipeline."
+                    f"Loop prevention (Bus): message from {msg.sender_id} suppressed ({suppress_reason}). Stored in history without triggering LLM pipeline."
                 )
                 s_id_short = msg.sender_id[:8] if msg.sender_id else "unknown"
+                notice = (
+                    f"🔇 [会话已静默/议题已关闭] 忽略来自 {s_id_short} 的非实质性消息 ({suppress_reason})，仅写入历史。"
+                    if suppress_reason in ("session_muted", "session_closed")
+                    else f"Loop prevention: received pure acknowledgment/status confirmation ({suppress_reason}) from {s_id_short}. Stored in history without auto-processing."
+                )
                 await self.message_bus.publish_outbound(
                     OutboundMessage(
                         channel="gateway",
                         session_id=history_session_id,
-                        content=f"Loop prevention: received pure acknowledgment/status confirmation from {s_id_short}. Stored in history without auto-processing.",
+                        content=notice,
                         type="thought",
                     )
                 )
@@ -2565,13 +2855,20 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         sender_ids = list(dict.fromkeys(it["sender_id"] for it in items if it.get("sender_id")))
         primary_sender = items[-1]["sender_id"]
 
-        # Check if all messages are pure acknowledgments or automated error notifications
+        # Check if all messages are pure acknowledgments, low-info sign-offs/recaps, muted/closed, or 429 errors
         all_pure_ack = True
         actionable_items = []
+        is_grp_batch = self._is_group_session(session_id)
         for it in items:
             text = it.get("text_content", "")
-            is_ack_or_err = self._is_automated_error_notification(text) or await self.is_pure_acknowledgment(text)
-            if not is_ack_or_err:
+            suppress_it, _ = await self._check_inbound_chatter_guard(
+                session_id,
+                text,
+                it.get("sender_id", "unknown"),
+                is_group=is_grp_batch or it.get("recipient_type") == "group",
+                message_id=it.get("message_id"),
+            )
+            if not suppress_it:
                 all_pure_ack = False
                 actionable_items.append(it)
 
@@ -3214,6 +3511,49 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             summary = "Agent offline."
 
         # Push to history/frontend AND broadcast to bridges
+    def refresh_agent_tools(self) -> int:
+        """Hot-refreshes active tool bindings after capability Skills or Custom Tools are deployed/rolled back."""
+        try:
+            from .skill_manager import skill_manager
+            active = skill_manager.get_active_tools()
+            if not hasattr(self, "tools_map") or not isinstance(self.tools_map, dict):
+                self.tools_map = {}
+            for t in active:
+                t_name = getattr(t, "name", None)
+                if t_name:
+                    self.tools_map[t_name] = t
+            logger.info(f"[AgentService] Hot-refreshed {len(active)} skill/custom tool(s).")
+            return len(active)
+        except Exception as e:
+            logger.warning(f"[AgentService] Failed refreshing agent tools: {e}")
+            return 0
+
+    async def run_github_architecture_radar(self, force: bool = False) -> dict[str, Any]:
+        """Weekly Core-Node radar comparing trending GitHub agent updates against Bit Politeia."""
+        try:
+            from .github_radar import github_radar
+            from .evolution_service import evolution_service
+
+            res = await github_radar.run_weekly_radar(
+                llm_client=self.llm,
+                agent_service=self,
+                force=force,
+            )
+            sig = res.get("signal")
+            if sig is not None and self.llm:
+                aip = await evolution_service.auto_explore_and_propose(
+                    llm_client=self.llm,
+                    agent_service=self,
+                    signal=sig,
+                )
+                if aip:
+                    res["aip_id"] = aip.aip_id
+                    res["aip_status"] = aip.status
+            return res
+        except Exception as e:
+            logger.error(f"[GitHubRadar] Execution failed: {e}", exc_info=True)
+            return {"status": "error", "error": str(e)}
+
     async def run_evolution_watcher(self):
         """Periodic task for the Autonomous Self-Evolving Agent Collective.
         Evaluates system performance, checks for architecture proposals, and audits active AIPs.
@@ -5069,6 +5409,7 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         is_retry: bool = False,
         original_msg_id: str = None,
         bypass_throttle: bool = False,
+        bypass_chatter_gate: bool = False,
         **kwargs,
     ) -> dict:
         """
@@ -5137,13 +5478,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
         # Recipient Type: How is it addressed?
         recipient_type = "direct"
-        if kwargs.get("message_type") == "group":
+        if str(kwargs.get("message_type") or "").lower() == "group":
             recipient_type = "group"
         else:
             from .p2p_service import p2p_service as _p2p
 
             local_node = _p2p.local_node
-            if local_node and recipient_id in local_node.group_ids:
+            if (local_node and recipient_id in local_node.group_ids) or (
+                _p2p.network_manager and recipient_id in _p2p.network_manager.groups
+            ) or str(recipient_id).startswith("grp_"):
                 recipient_type = "group"
 
         # 3. Log Outbound Message (History) - Skip if retry (we update status later)
@@ -5153,6 +5496,74 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
         # Use a single UTC timestamp for consistent tracking
         msg_timestamp = datetime.now(UTC)
+
+        # 2.4 Outbound Anti-Chatter Gate (Group + Direct P2P; Resident & bypass_chatter_gate exempt)
+        if not is_retry and recipient_id != "resident":
+            if bypass_chatter_gate:
+                self.reopen_session_chatter_state(recipient_id, reason="resident_manual_send")
+            elif package_type == "chat":
+                from .chatter_guard import chatter_guard
+
+                cg_session = session_manager.get_session(recipient_id, "p2p")
+                recent_msgs = self._get_recent_session_messages(norm_target, limit=6)
+                decision = await chatter_guard.evaluate_outbound(
+                    session_id=recipient_id,
+                    candidate_text=text_to_check,
+                    recent_messages=recent_msgs,
+                    is_group=(recipient_type == "group"),
+                    pure_ack_checker=self._is_pure_acknowledgment_rules,
+                    aux_llm=self._get_auxiliary_llm(max_tokens=512),
+                    session_meta=cg_session.metadata,
+                    known_names=self._get_known_node_names(),
+                    self_name=getattr(self, "name", None),
+                    self_node_id=(p2p_service.local_node.node_id if p2p_service.local_node else None),
+                )
+                if not decision.allow:
+                    _, should_auto_close = chatter_guard.record_low_info(cg_session.metadata)
+                    cg_session.metadata["pending_reply"] = None
+                    cg_session.metadata["pending_reply_at"] = None
+                    session_manager.save_session(cg_session)
+
+                    self.history.append(
+                        Message(
+                            id=msg_id,
+                            content=text_to_check,
+                            sender="agent",
+                            timestamp=msg_timestamp,
+                            session_id=norm_target,
+                            status="suppressed",
+                            metadata={
+                                "is_p2p": True,
+                                "suppressed_by": "chatter_guard",
+                                "suppress_reason": decision.reason,
+                            },
+                        )
+                    )
+                    self.resident_memory.log_interaction(
+                        "agent",
+                        text_to_check,
+                        msg_type=package_type,
+                        session_id=norm_target,
+                        status="suppressed",
+                        msg_id=msg_id,
+                    )
+                    await self.message_bus.publish_outbound(
+                        OutboundMessage(
+                            channel="gateway",
+                            session_id=norm_target,
+                            content=f"🔇 [出站防刷屏拦截] 原因：{decision.reason}\n已拦截内容：{text_to_check}",
+                            type="thought",
+                        )
+                    )
+                    if should_auto_close and recipient_type == "group":
+                        await self._maybe_auto_close_group_topic(
+                            recipient_id, reason="outbound_consecutive_low_info"
+                        )
+                    return {
+                        "success": False,
+                        "status": "suppressed_low_info",
+                        "reason": decision.reason,
+                    }
 
         if not is_retry:
             # 2.5 P2P Rate Limiting (Throttling) for non-resident sessions
@@ -6948,6 +7359,12 @@ async def run_evolution_watcher_proxy():
     """Proxy for agent_service.run_evolution_watcher"""
     if agent_service:
         await agent_service.run_evolution_watcher()
+
+
+async def run_github_radar_proxy():
+    """Proxy for agent_service.run_github_architecture_radar (weekly, Core Node only)."""
+    if agent_service:
+        await agent_service.run_github_architecture_radar(force=False)
 
 
 async def compress_history_proxy():

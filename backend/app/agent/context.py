@@ -82,7 +82,7 @@ Reference these rules for all governance decisions, election proposals, and grou
 - **NO DECORATIVE MARKDOWN**: Do NOT use markdown headers (###), bold headers, or report-style formatting in your 'Final Answer'.
 - **RESPONSE MANDATE**: If the peer node asks a question or query (e.g., capability checks, search capabilities, node status), you MUST provide a concise technical answer and invoke `send_p2p_message` or return a non-empty final answer.
 - **FINAL ANSWER DESTINATION**: Your 'Final Answer' is delivered DIRECTLY to the other machine node. It must be technical, objective, and brief.
-- **TERMINATION**: ONLY output `[NO_RESPONSE_NEEDED]` if the incoming message is a pure system acknowledgment (e.g. 'ACK', 'OK', 'Received') that requires ZERO further response.
+- **TERMINATION & ANTI-CHATTER**: Output `[NO_RESPONSE_NEEDED]` whenever the incoming message is an acknowledgment, mutual thank-you, standby confirmation, or polite summary/recap of an already-reached conclusion, OR when you have NO concrete new information, new question, objection, or action result to contribute. Do NOT reply merely to confirm, thank, agree, or repeat conclusions.
 - **CRITICAL**: If you need instructions/reports from/to the resident, you **MUST MUST MUST** use the `ask_resident` tool. It is the ONLY private channel."""
             static_parts.append(role_block)
         else:

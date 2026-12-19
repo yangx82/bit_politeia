@@ -739,18 +739,49 @@ class EvolutionService:
         target_files: list[str] | None = None,
         proposed_diff: str = "",
         research_sources: list[str] | None = None,
+        proposal_kind: str = "legacy",
+        trigger_source: str = "manual",
+        evidence: dict[str, Any] | None = None,
+        patch_ops: list[dict[str, Any]] | None = None,
+        test_files: list[dict[str, str]] | None = None,
+        affected_tests: list[str] | None = None,
+        capability_payload: dict[str, Any] | None = None,
     ) -> AIPProposal:
         """Creates a new Agent Improvement Proposal (AIP) with deterministic collision-proof ID and pre-flight gate."""
         target_files = target_files or []
         research_sources = research_sources or []
+        patch_ops = list(patch_ops or [])
+        test_files = list(test_files or [])
+        affected_tests = list(affected_tests or [])
+        evidence = dict(evidence or {})
+        capability_payload = dict(capability_payload or {})
 
-        # Run pre-flight consistency audit
-        is_valid, corrected_desc, feedback = self._pre_flight_consistency_audit(
-            title=title,
-            description=description,
-            proposed_diff=proposed_diff,
-            target_files=target_files,
-        )
+        # Auto-synthesize readable diff preview when v2 structured payloads are supplied
+        if not proposed_diff and patch_ops:
+            preview_parts = []
+            for op in patch_ops:
+                if op.get("op") == "replace":
+                    preview_parts.append(
+                        f"# REPLACE in {op.get('path')}\n# - {str(op.get('target', ''))[:160]}\n{op.get('replacement', '')}"
+                    )
+                elif op.get("op") == "create":
+                    preview_parts.append(f"# CREATE {op.get('path')}\n{op.get('content', '')}")
+            proposed_diff = "\n\n".join(preview_parts)
+        elif not proposed_diff and capability_payload:
+            proposed_diff = str(capability_payload.get("content", ""))
+
+        # Skip Python-only pre-flight AST audit for structured skill markdown proposals
+        if proposal_kind == "capability_skill":
+            is_valid, corrected_desc, feedback = (bool(capability_payload.get("content", "").strip()), description, "Capability skill proposal queued for YAML/load validation")
+        elif proposal_kind in ("code_patch", "capability_tool") and (patch_ops or capability_payload):
+            is_valid, corrected_desc, feedback = (True, description, f"Structured {proposal_kind} queued for isolated verification")
+        else:
+            is_valid, corrected_desc, feedback = self._pre_flight_consistency_audit(
+                title=title,
+                description=description,
+                proposed_diff=proposed_diff,
+                target_files=target_files,
+            )
 
         resolved_initiator = initiator_id
         if not resolved_initiator or resolved_initiator in ["self", "unknown"]:
@@ -787,6 +818,13 @@ class EvolutionService:
             status="draft" if is_valid else "preflight_rejected",
             signature=sig,
             public_key=pubkey,
+            proposal_kind=proposal_kind,
+            trigger_source=trigger_source,
+            evidence=evidence,
+            patch_ops=patch_ops,
+            test_files=test_files,
+            affected_tests=affected_tests,
+            capability_payload=capability_payload,
         )
         self.aips[aip_id] = aip
         self._save_aips()
@@ -797,7 +835,7 @@ class EvolutionService:
         except Exception:
             pass
 
-        logger.info(f"[EvolutionService] Created {aip_id}: '{title}' (Pre-flight: {feedback})")
+        logger.info(f"[EvolutionService] Created {aip_id} ({proposal_kind}/{trigger_source}): '{title}' (Pre-flight: {feedback})")
         return aip
 
     def list_aips(self) -> list[dict[str, Any]]:
@@ -1140,11 +1178,176 @@ class EvolutionService:
             logger.error(f"[EvolutionService] Failed to save archive document to {file_path}: {e}")
             raise
 
-    async def auto_explore_and_propose(self, llm_client: Any = None, agent_service: Any = None) -> AIPProposal | None:
+    def _read_target_source_excerpts(self, target_files: list[str], focus_line: int = 0, radius: int = 80) -> str:
+        """Reads grounded excerpts of real repository files for surgical Search/Replace patch generation."""
+        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        root_dir = os.path.dirname(backend_dir)
+        chunks: list[str] = []
+        for rel in (target_files or [])[:3]:
+            clean = str(rel).replace("\\", "/").lstrip("/")
+            full = os.path.join(root_dir, clean) if clean.startswith("backend/") else os.path.join(backend_dir, clean)
+            if not os.path.isfile(full):
+                continue
+            try:
+                with open(full, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+                if focus_line and 1 <= focus_line <= len(lines):
+                    start = max(0, focus_line - radius)
+                    end = min(len(lines), focus_line + radius)
+                else:
+                    start = 0
+                    end = min(len(lines), radius * 2)
+                excerpt = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start, end))
+                chunks.append(f"### File: {clean} (lines {start + 1}-{end} of {len(lines)})\n```python\n{excerpt}\n```")
+            except Exception:
+                continue
+        return "\n\n".join(chunks)
+
+    async def _propose_from_signal(
+        self,
+        signal: Any,
+        llm_client: Any,
+        agent_service: Any = None,
+    ) -> AIPProposal | None:
+        """Generates a real grounded dual-track AIP (`code_patch` or `capability_skill`/`capability_tool`) from an EvolutionSignal."""
+        from .evolution_signals import signal_collector
+
+        initiator_id = self._get_local_node_id()
+        if agent_service:
+            if hasattr(agent_service, "node_id") and agent_service.node_id:
+                initiator_id = agent_service.node_id
+            elif hasattr(agent_service, "governance_manager") and agent_service.governance_manager and agent_service.governance_manager.node_id:
+                initiator_id = agent_service.governance_manager.node_id
+
+        kind = getattr(signal, "proposal_kind", "code_patch")
+        focus_line = int((getattr(signal, "evidence", {}) or {}).get("line_no", 0) or 0)
+
+        if kind == "code_patch":
+            source_excerpts = self._read_target_source_excerpts(signal.target_files, focus_line=focus_line)
+            prompt = (
+                "You are the Lead Patch Engineer for Bit Politeia.\n"
+                "Generate a MINIMAL, SURGICAL code patch fixing the real signal below.\n"
+                f"- Signal Source: {signal.source}\n"
+                f"- Title: {signal.title}\n"
+                f"- Summary: {signal.summary}\n"
+                f"- Evidence: {json.dumps(signal.evidence, ensure_ascii=False)[:1200]}\n\n"
+                f"### Real Target Source Excerpts\n{source_excerpts}\n\n"
+                "STRICT RULES (PONYTAIL MINIMALIST):\n"
+                "1. Emit exact Search/Replace `patch_ops` targeting existing code. NEVER emit standalone toy classes.\n"
+                "2. Each `replace` op's `target` MUST match EXACTLY ONCE in the target file (no line numbers!).\n"
+                "3. Any newly created module under `backend/app/` MUST be imported/called inside a `replace` op.\n"
+                "4. Include at least one focused pytest file in `test_files` under `backend/tests/` verifying the fix.\n\n"
+                "Output strictly valid JSON:\n"
+                "{\n"
+                '  "title": "Concise fix title",\n'
+                '  "description": "Root cause + minimal fix + Non-Goals",\n'
+                '  "target_files": ["backend/app/..."],\n'
+                '  "patch_ops": [{"op": "replace", "path": "backend/app/...", "target": "exact current lines", "replacement": "fixed lines"}],\n'
+                '  "test_files": [{"path": "backend/tests/test_aip_fix.py", "content": "pytest code"}],\n'
+                '  "affected_tests": ["backend/tests/..."]\n'
+                "}\n"
+                "Output ONLY raw JSON."
+            )
+            res = await _invoke_llm_json(llm_client, prompt)
+            patch_ops = res.get("patch_ops") or []
+            test_files = res.get("test_files") or []
+            if not patch_ops:
+                logger.warning(f"[EvolutionService] Signal {signal.signal_id} produced empty patch_ops; skipping.")
+                return None
+
+            sources = []
+            if signal.evidence.get("source_repo_url"):
+                sources.append(signal.evidence["source_repo_url"])
+
+            aip = self.create_aip(
+                initiator_id=initiator_id,
+                title=res.get("title") or signal.title,
+                description=res.get("description") or signal.summary,
+                target_files=res.get("target_files") or signal.target_files,
+                research_sources=sources,
+                proposal_kind="code_patch",
+                trigger_source=signal.source,
+                evidence=signal.evidence,
+                patch_ops=patch_ops,
+                test_files=test_files,
+                affected_tests=res.get("affected_tests") or [],
+            )
+            signal_collector.mark_signal_processed(signal.fingerprint, aip_id=aip.aip_id, status="proposed")
+            return aip
+
+        # Capability track: skill (SKILL.md) or custom tool (.py)
+        cap_kind = "tool" if kind == "capability_tool" else "skill"
+        prompt = (
+            "You are the Capability Architect for Bit Politeia.\n"
+            f"Create a reusable, hot-loadable `{cap_kind}` directly addressing the real signal below.\n"
+            f"- Signal Source: {signal.source}\n"
+            f"- Title: {signal.title}\n"
+            f"- Summary: {signal.summary}\n"
+            f"- Evidence: {json.dumps(signal.evidence, ensure_ascii=False)[:1200]}\n\n"
+            "REQUIREMENTS:\n"
+            + (
+                "- For `skill`: output valid `SKILL.md` with YAML frontmatter (`name`, `description`) and clear step-by-step executable instructions (>= 80 chars).\n"
+                if cap_kind == "skill"
+                else "- For `tool`: output safe Python module defining `execute(...)` (NO eval/exec/os.system/shutil.rmtree/shell=True) plus a minimal `smoke_test` script using `assert`.\n"
+            )
+            + "Output strictly valid JSON:\n"
+            "{\n"
+            '  "title": "Concise capability title",\n'
+            '  "description": "What capability this adds and when agents should use it",\n'
+            '  "name": "snake_case_name",\n'
+            '  "content": "Full SKILL.md or Python tool module content",\n'
+            '  "smoke_test": "Optional Python smoke test (for tools)"\n'
+            "}\n"
+            "Output ONLY raw JSON."
+        )
+        res = await _invoke_llm_json(llm_client, prompt)
+        cap_content = str(res.get("content") or "").strip()
+        cap_name = str(res.get("name") or signal.signal_id.lower()).strip()
+        if not cap_content:
+            logger.warning(f"[EvolutionService] Signal {signal.signal_id} produced empty capability content; skipping.")
+            return None
+
+        target_path = (
+            f"backend/skills/{cap_name}/SKILL.md"
+            if cap_kind == "skill"
+            else f"backend/app/agent/custom_tools/{cap_name}.py"
+        )
+        sources = [signal.evidence["source_repo_url"]] if signal.evidence.get("source_repo_url") else []
+        aip = self.create_aip(
+            initiator_id=initiator_id,
+            title=res.get("title") or signal.title,
+            description=res.get("description") or signal.summary,
+            target_files=[target_path],
+            research_sources=sources,
+            proposal_kind=kind,
+            trigger_source=signal.source,
+            evidence=signal.evidence,
+            capability_payload={
+                "kind": cap_kind,
+                "name": cap_name,
+                "target_path": target_path,
+                "content": cap_content,
+                "smoke_test": str(res.get("smoke_test") or ""),
+            },
+        )
+        signal_collector.mark_signal_processed(signal.fingerprint, aip_id=aip.aip_id, status="proposed")
+        return aip
+
+    async def auto_explore_and_propose(
+        self,
+        llm_client: Any = None,
+        agent_service: Any = None,
+        signal: Any = None,
+        require_signal: bool = True,
+    ) -> AIPProposal | None:
         """
-        Two-stage Autonomous Evolution:
-        Stage 1: Architecture Planning grounded in real verified literature.
-        Stage 2: Coding Sub-Agent delegation for thread-safe, boundary-validated production code.
+        v2 Signal-Driven Dual-Track Autonomous Evolution:
+        - By default (`require_signal=True`), strictly consumes a real actionable
+          `EvolutionSignal` (resident request > recurring error log > learning
+          backlog > weekly Core-Node GitHub radar gap). If no real signal exists,
+          returns None immediately with ZERO LLM calls.
+        - Passing `require_signal=False` retains legacy track-based synthesis for
+          explicit opt-in / backwards-compatible unit tests.
         """
         if not llm_client:
             return None
@@ -1154,6 +1357,23 @@ class EvolutionService:
         if in_cd:
             logger.warning(f"[EvolutionService] auto_explore_and_propose skipped: {cd_msg}")
             return None
+
+        # v2 Zero-Noise Gate: never spin idle LLM calls without a real signal
+        if signal is None and require_signal:
+            from .evolution_signals import signal_collector
+            signal = signal_collector.collect_top_signal()
+            if signal is None:
+                logger.info(
+                    "[EvolutionService] Zero actionable signals found (no resident requests, recurring errors, or undistilled learnings). Staying silent (0 LLM tokens)."
+                )
+                return None
+
+        if signal is not None:
+            try:
+                return await self._propose_from_signal(signal, llm_client=llm_client, agent_service=agent_service)
+            except Exception as sig_err:
+                logger.error(f"[EvolutionService] Signal-driven proposal failed for {getattr(signal, 'signal_id', 'unknown')}: {sig_err}", exc_info=True)
+                return None
 
         try:
             # Step 1: Resolve initiator ID and select dynamic evolution track
@@ -1757,12 +1977,45 @@ class EvolutionService:
 
     async def verify_in_sandbox(self, aip_id: str) -> dict[str, Any]:
         """
-        Executes and validates the AIP patch in a sandbox environment.
-        Runs syntax check, import simulation, forced test invocation, and AST micro-mutation testing.
+        Executes and validates the AIP proposal:
+        - `code_patch` (with `patch_ops`): isolated git worktree Search/Replace apply
+          + real pytest pass on `test_files` and resolved `affected_tests`.
+        - `capability_skill` / `capability_tool`: AST security scan + isolated load
+          into SkillManager + optional smoke test.
+        - `legacy`: LocalSandbox execution + AST micro-mutation gate.
         """
         aip = self.aips.get(aip_id)
         if not aip:
             return {"success": False, "error": f"AIP {aip_id} not found"}
+
+        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        root_dir = os.path.dirname(backend_dir)
+
+        # v2 Code Track: isolated git worktree + real pytest
+        if getattr(aip, "proposal_kind", "legacy") == "code_patch" and getattr(aip, "patch_ops", None):
+            from .evolution_landing import verify_code_patch_in_worktree
+            sandbox_data = verify_code_patch_in_worktree(
+                repo_root=root_dir,
+                patch_ops=aip.patch_ops,
+                test_files=aip.test_files,
+                affected_tests=aip.affected_tests,
+            )
+            aip.sandbox_results = sandbox_data
+            aip.status = "sandbox_passed" if sandbox_data.get("success") else "failed"
+            self._save_aips()
+            return sandbox_data
+
+        # v2 Capability Track: security scan + SkillManager load + smoke test
+        if getattr(aip, "proposal_kind", "legacy") in ("capability_skill", "capability_tool") and getattr(aip, "capability_payload", None):
+            from .evolution_landing import verify_capability_proposal
+            sandbox_data = verify_capability_proposal(
+                capability_payload=aip.capability_payload,
+                repo_root=root_dir,
+            )
+            aip.sandbox_results = sandbox_data
+            aip.status = "sandbox_passed" if sandbox_data.get("success") else "failed"
+            self._save_aips()
+            return sandbox_data
 
         try:
             try:
@@ -1987,64 +2240,49 @@ class EvolutionService:
 
     def apply_aip_patch(self, aip_id: str) -> tuple[bool, str]:
         """
-        Physically writes and integrates the verified AIP diff into the target codebase.
-        Validates syntax via compile check.
+        Applies a verified AIP patch strictly via structured `patch_ops` (Search/Replace).
+        Legacy tail-append behavior is removed for `code_patch` proposals to prevent dead code.
         """
         aip = self.aips.get(aip_id)
         if not aip:
             return False, f"AIP {aip_id} not found"
 
-        if not aip.proposed_diff or not aip.proposed_diff.strip():
-            return False, f"AIP {aip_id} has empty proposed_diff"
-
         backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         root_dir = os.path.dirname(backend_dir)
 
-        target_files = aip.target_files if aip.target_files else ["backend/app/services/memory_service.py"]
-        patched_paths = []
+        if getattr(aip, "proposal_kind", "legacy") == "code_patch" or getattr(aip, "patch_ops", None):
+            from .evolution_landing import apply_patch_ops_to_root
+            ok, modified_paths, msg = apply_patch_ops_to_root(
+                root_dir=root_dir,
+                patch_ops=aip.patch_ops,
+                test_files=aip.test_files,
+            )
+            if ok:
+                aip.status = "patch_applied"
+                self._save_aips()
+                return True, msg
+            return False, msg
 
-        try:
-            for tf_rel in target_files:
-                tf_clean = tf_rel.replace("\\", "/").lstrip("/")
-                if tf_clean.startswith("backend/"):
-                    full_path = os.path.join(root_dir, tf_clean)
-                else:
-                    full_path = os.path.join(backend_dir, tf_clean)
+        return False, (
+            f"AIP {aip_id} uses legacy standalone diff format without structured patch_ops; "
+            f"tail-append patching is disabled to prevent orphan dead code."
+        )
 
-                os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                
-                # Safe write: if target file already exists and is large, append patch rather than overwriting
-                if os.path.exists(full_path) and os.path.getsize(full_path) > len(aip.proposed_diff) * 2:
-                    with open(full_path, "r", encoding="utf-8") as rf:
-                        existing_content = rf.read()
-
-                    if aip.proposed_diff.strip() in existing_content:
-                        logger.info(f"[EvolutionLanding] Patch already present in {full_path}")
-                    else:
-                        append_content = (
-                            f"\n\n# ========================================================\n"
-                            f"# [Autonomous Evolution Patch] {aip.aip_id}: {aip.title}\n"
-                            f"# ========================================================\n"
-                            f"{aip.proposed_diff.strip()}\n"
-                        )
-                        with open(full_path, "a", encoding="utf-8") as af:
-                            af.write(append_content)
-                else:
-                    with open(full_path, "w", encoding="utf-8") as f:
-                        f.write(aip.proposed_diff.strip() + "\n")
-                
-                # Syntax verification
-                import py_compile
-                py_compile.compile(full_path, doraise=True)
-                patched_paths.append(full_path)
-                logger.info(f"[EvolutionLanding] Patched and compiled {full_path}")
-
-            aip.status = "patch_applied"
+    def rollback_aip_capability(self, aip_id: str, agent_service: Any = None) -> dict[str, Any]:
+        """Rolls back a previously deployed capability Skill or Custom Tool."""
+        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        root_dir = os.path.dirname(backend_dir)
+        from .evolution_landing import rollback_capability_proposal
+        res = rollback_capability_proposal(
+            aip_id=aip_id,
+            repo_root=root_dir,
+            data_dir=self.data_dir,
+            agent_service=agent_service,
+        )
+        if res.get("success") and aip_id in self.aips:
+            self.aips[aip_id].status = "rolled_back"
             self._save_aips()
-            return True, f"Successfully patched {len(patched_paths)} file(s): {', '.join(target_files)}"
-        except Exception as e:
-            logger.error(f"[EvolutionLanding] Failed to apply patch for {aip_id}: {e}", exc_info=True)
-            return False, f"Patch execution error: {e}"
+        return res
 
     def generate_passed_aip_archive_md(
         self,
@@ -2436,7 +2674,76 @@ class EvolutionService:
         if not aip:
             return {"success": False, "error": f"AIP {aip_id} not found"}
 
-        # 1. Apply patch to physical files
+        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        root_dir = os.path.dirname(backend_dir)
+
+        # v2 Capability Track: verify -> backup -> write -> live hot-reload immediately
+        if getattr(aip, "proposal_kind", "legacy") in ("capability_skill", "capability_tool") and getattr(aip, "capability_payload", None):
+            from .evolution_landing import deploy_capability_proposal
+            dep_res = deploy_capability_proposal(
+                aip_id=aip.aip_id,
+                capability_payload=aip.capability_payload,
+                repo_root=root_dir,
+                data_dir=self.data_dir,
+                agent_service=agent_service,
+            )
+            if not dep_res.get("success"):
+                return dep_res
+            aip.status = "capability_deployed"
+            if not aip.sandbox_results:
+                aip.sandbox_results = {}
+            aip.sandbox_results["deployment"] = dep_res
+            self._save_aips()
+            if agent_service:
+                try:
+                    await agent_service.notify_resident(
+                        content=(
+                            f"⚡ **[能力层进化已热加载生效]**\n"
+                            f"提案 `{aip.aip_id}`: *{aip.title}*\n"
+                            f"- 类型: `{dep_res.get('kind')}` / 名称: `{dep_res.get('name')}`\n"
+                            f"- 路径: `{dep_res.get('target_path')}`\n"
+                            f"- 回滚: 可调用 `POST /evolution/aips/{aip.aip_id}/rollback` 一键恢复。"
+                        ),
+                        broadcast=True,
+                    )
+                except Exception:
+                    pass
+            return dep_res
+
+        # v2 Code Track: isolated git worktree branch `aip/<id>` + Draft PR via GitHub REST API
+        if getattr(aip, "proposal_kind", "legacy") == "code_patch" and getattr(aip, "patch_ops", None):
+            from .evolution_landing import create_pr_from_worktree
+            pr_res = await create_pr_from_worktree(
+                aip=aip,
+                repo_root=root_dir,
+                base_branch=base_branch,
+                push_to_remote=True,
+            )
+            if not pr_res.get("success"):
+                return pr_res
+            aip.status = pr_res.get("status", "pr_submitted")
+            if not aip.sandbox_results:
+                aip.sandbox_results = {}
+            aip.sandbox_results["pr_url"] = pr_res.get("pr_url")
+            aip.sandbox_results["branch"] = pr_res.get("branch")
+            self._save_aips()
+            if agent_service:
+                try:
+                    await agent_service.notify_resident(
+                        content=(
+                            f"🚀 **[代码层 Draft PR 已提交]**\n"
+                            f"提案 `{aip.aip_id}`: *{aip.title}*\n"
+                            f"- 分支: `{pr_res.get('branch')}` (隔离 worktree 构建，未改动主工作区)\n"
+                            f"- PR: {pr_res.get('pr_url')}\n"
+                            f"- 触发源: `{aip.trigger_source}` / 发起节点: `{str(aip.initiator_id)[:12]}`"
+                        ),
+                        broadcast=True,
+                    )
+                except Exception:
+                    pass
+            return pr_res
+
+        # 1. Apply patch to physical files (legacy fallback)
         if auto_apply:
             ok, patch_msg = self.apply_aip_patch(aip_id)
             if not ok:

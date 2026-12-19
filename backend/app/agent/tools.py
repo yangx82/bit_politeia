@@ -33,11 +33,19 @@ async def send_p2p_message(recipient_id: str, content: str, message_type: str = 
         # Use AgentService wrapper to ensure consistent logging and WebRTC fallback logic
         from app.services.agent_service import agent_service
 
-        result = await agent_service.send_p2p_message(recipient_id, content)
+        result = await agent_service.send_p2p_message(
+            recipient_id, content, message_type=(message_type or "direct").lower()
+        )
 
         if result.get("success"):
             mode = result.get("mode", "unknown")
             return f"Message sent to {recipient_id} via {mode}: SUCCESS"
+        elif result.get("status") == "suppressed_low_info":
+            return (
+                f"[SUPPRESSED_LOW_INFO] Outbound message was suppressed by the anti-chatter gate "
+                f"(reason: {result.get('reason')}). Do NOT retry sending confirmations, thank-yous, or recaps. "
+                f"Output [NO_RESPONSE_NEEDED]."
+            )
         else:
             return f"Failed to send message: {result.get('error')}"
 

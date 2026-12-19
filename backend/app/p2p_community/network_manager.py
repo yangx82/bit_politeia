@@ -630,6 +630,8 @@ class NetworkManager:
             MessageType.FILE,
             MessageType.ELECTION,
             MessageType.GROUP_CONFIG,
+            MessageType.CONSENSUS_REPORT,
+            MessageType.TOPIC_CLOSURE,
         )
 
         # Helper to route to single node with fallback & offline mailbox
@@ -696,6 +698,9 @@ class NetworkManager:
                 MessageType.PROPOSAL,
                 MessageType.VOTE,
                 MessageType.GROUP_CONFIG,
+                MessageType.REVIEW_CARD,
+                MessageType.CONSENSUS_REPORT,
+                MessageType.TOPIC_CLOSURE,
             )
             and not is_recipient_node
         )

@@ -137,7 +137,10 @@ async def send_p2p_message(payload: dict = Body(...)) -> dict:
     # 这样可以确保消息立即发送
     try:
         result = await agent_service.send_p2p_message(
-            target_id, {"text": text_content}, message_type=effective_msg_type
+            target_id,
+            {"text": text_content},
+            message_type=effective_msg_type,
+            bypass_chatter_gate=True,
         )
 
         if result.get("success"):
@@ -354,4 +357,65 @@ async def apply_and_create_pr_endpoint(aip_id: str) -> dict:
     except Exception as e:
         logger.error(f"Error applying PR for AIP {aip_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/evolution/requests")
+async def create_evolution_request(payload: dict = Body(...)) -> dict:
+    """Enqueue an explicit Resident evolution request (highest signal priority)."""
+    title = str(payload.get("title") or "").strip()
+    description = str(payload.get("description") or "").strip()
+    if not title or not description:
+        raise HTTPException(status_code=400, detail="title and description are required")
+    proposal_kind = str(payload.get("proposal_kind") or "code_patch")
+    target_files = payload.get("target_files") or []
+    try:
+        from ...services.evolution_signals import signal_collector
+        sig = signal_collector.enqueue_resident_request(
+            title=title,
+            description=description,
+            proposal_kind=proposal_kind,
+            target_files=target_files,
+        )
+        return {"status": "enqueued", "signal": sig.to_dict()}
+    except Exception as e:
+        logger.error(f"Error enqueuing evolution request: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/evolution/radar/run")
+async def trigger_github_radar(force: bool = True) -> dict:
+    """Manually trigger the GitHub Agent Architecture Radar gap diagnosis."""
+    try:
+        from ...services.agent_service import agent_service
+        res = await agent_service.run_github_architecture_radar(force=force)
+        sig = res.get("signal")
+        return {
+            "status": res.get("status"),
+            "updates_count": res.get("updates_count", 0),
+            "brief_md": res.get("brief_md", ""),
+            "signal": sig.to_dict() if hasattr(sig, "to_dict") else sig,
+            "aip_id": res.get("aip_id"),
+            "aip_status": res.get("aip_status"),
+        }
+    except Exception as e:
+        logger.error(f"Error running GitHub radar: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/evolution/aips/{aip_id}/rollback")
+async def rollback_evolution_capability(aip_id: str) -> dict:
+    """Rollback a deployed capability Skill or Custom Tool to its previous backup."""
+    try:
+        from ...services.evolution_service import evolution_service
+        from ...services.agent_service import agent_service
+        res = evolution_service.rollback_aip_capability(aip_id, agent_service=agent_service)
+        if res.get("success"):
+            return res
+        raise HTTPException(status_code=400, detail=res.get("error", "Rollback failed"))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error rolling back AIP {aip_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 

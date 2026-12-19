@@ -208,7 +208,7 @@ class Node:
                 has_pem_key = bool(public_key and public_key.strip().startswith("-----BEGIN"))
 
                 msg_type_lower = str(msg_data.get("message_type", "")).lower()
-                is_governance = msg_type_lower in ("proposal", "vote", "election")
+                is_governance = msg_type_lower in ("proposal", "vote", "election", "topic_closure")
 
                 if has_pem_key and self.network_manager and hasattr(self.network_manager, "message_protocol"):
                     is_valid = self.network_manager.message_protocol.verify_message(msg_obj, public_key)

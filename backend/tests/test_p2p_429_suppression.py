@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import asyncio
-from datetime import datetime, UTC
+from datetime import datetime, timezone
+UTC = timezone.utc
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 

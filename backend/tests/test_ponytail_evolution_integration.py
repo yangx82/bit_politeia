@@ -202,7 +202,7 @@ async def test_auto_explore_and_propose_embeds_ponytail_ladder(evo_service):
     with patch("app.services.evolution_service._invoke_llm_json", side_effect=mock_invoke), \
          patch.object(evo_service, "is_in_cooldown", return_value=(False, "")):
 
-        aip = await evo_service.auto_explore_and_propose(llm_client=mock_llm)
+        aip = await evo_service.auto_explore_and_propose(llm_client=mock_llm, require_signal=False)
         assert aip is not None
         assert len(captured_prompts) == 2
 

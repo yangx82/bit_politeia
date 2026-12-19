@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import asyncio
-from datetime import datetime, UTC
+from datetime import datetime, timezone
+UTC = timezone.utc
 import pytest
 import uuid
 

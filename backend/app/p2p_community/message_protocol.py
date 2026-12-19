@@ -44,6 +44,7 @@ class MessageType(Enum):
     # Multi-Agent High-Efficiency Collaboration SOP
     REVIEW_CARD = "review_card"  # 结构化同行评审单 (AIP Review Card)
     CONSENSUS_REPORT = "consensus_report"  # 核心节点仲裁报告 (Core Node Arbiter Consensus Report)
+    TOPIC_CLOSURE = "topic_closure"  # 核心节点议题关闭信号 (Core Node Topic Closure Signal)
 
 
 @dataclass

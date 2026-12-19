@@ -819,22 +819,47 @@ class NotifyStage(PipelineStage):
 
             # 1.6 P2P Outbound Fallback Delivery: Ensure peer receives message if tool call was omitted
             if context.input_message.channel == "p2p" and confirmation and "[NO_RESPONSE_NEEDED]" not in confirmation:
-                p2p_tool_called = any(r.get("tool") == "send_p2p_message" for r in context.tool_results)
-                if not p2p_tool_called and hasattr(agent, "send_p2p_message"):
+                p2p_tool_results = [r for r in context.tool_results if r.get("tool") == "send_p2p_message"]
+                p2p_tool_called = bool(p2p_tool_results)
+                if p2p_tool_called and all(
+                    "[SUPPRESSED_LOW_INFO]" in str(r.get("output", "")) for r in p2p_tool_results
+                ):
+                    confirmation = "[NO_RESPONSE_NEEDED]"
+                    context.final_answer = "[NO_RESPONSE_NEEDED]"
+                elif not p2p_tool_called and hasattr(agent, "send_p2p_message"):
                     logger.info(f"[{context.session.session_id}] P2P Fallback Delivery: Auto-routing final answer via send_p2p_message.")
                     target_id = context.input_message.session_id or context.input_message.sender_id
                     try:
-                        msg_kind = "group" if context.input_message.session_id and "group" in context.input_message.session_id.lower() else "direct"
-                        await agent.send_p2p_message(
+                        from ..services.p2p_service import p2p_service
+
+                        is_grp = (
+                            bool(
+                                target_id
+                                and (
+                                    str(target_id).startswith("grp_")
+                                    or "group" in str(target_id).lower()
+                                    or (str(target_id).startswith("L") and "-" in str(target_id))
+                                )
+                            )
+                            or bool(
+                                p2p_service.local_node
+                                and target_id in getattr(p2p_service.local_node, "group_ids", set())
+                            )
+                        )
+                        msg_kind = "group" if is_grp else "direct"
+                        send_res = await agent.send_p2p_message(
                             recipient_id=target_id,
                             content=confirmation,
-                            msg_type=msg_kind
+                            message_type=msg_kind,
                         )
+                        if isinstance(send_res, dict) and send_res.get("status") == "suppressed_low_info":
+                            confirmation = "[NO_RESPONSE_NEEDED]"
+                            context.final_answer = "[NO_RESPONSE_NEEDED]"
                     except Exception as err:
                         logger.error(f"P2P Fallback Delivery failed: {err}")
 
-            # 2. Always mirror to Gateway for Observability
-            if confirmation:
+            # 2. Always mirror to Gateway for Observability (skip silent [NO_RESPONSE_NEEDED] terminations)
+            if confirmation and "[NO_RESPONSE_NEEDED]" not in confirmation:
                 await agent.message_bus.publish_outbound(
                     OutboundMessage(
                         channel="gateway",
