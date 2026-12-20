@@ -1,13 +1,23 @@
 import logging
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 # Import models from p2p_community (adjust path as needed)
-from ..p2p_community.bootstrap_client import GroupInfo, NodeRegistration, PeerAddress
+from ..p2p_community.bootstrap_client import (
+    GroupInfo,
+    NodeRegistration,
+    PeerAddress,
+    build_bootstrap_request_signable,
+    is_valid_pem_public_key,
+    sign_bootstrap_request,
+    verify_bootstrap_request_signature,
+)
 from ..p2p_community.reputation import ReputationManager
 from .bootstrap_storage import BootstrapStorage
 from .community_config import community_config
+
+UTC = timezone.utc
 
 logger = logging.getLogger(__name__)
 
@@ -138,50 +148,60 @@ class BootstrapService:
         """Return the list of nodes pending approval to join a specific group."""
         return self._pending_joins.get(group_id, [])
 
-    def _create_child_group(self, parent_id: str) -> GroupInfo | None:
-        if parent_id not in self._groups:
-            return None
-        parent = self._groups[parent_id]
+    def _find_peer_case_insensitive(self, node_id: str) -> PeerAddress | None:
+        if node_id in self._peers:
+            return self._peers[node_id]
+        lower_nid = node_id.lower()
+        for nid, peer in self._peers.items():
+            if nid.lower() == lower_nid:
+                return peer
+        return None
 
-        child_count = sum(1 for g in self._groups.values() if g.parent_id == parent_id)
-        if child_count >= self.max_subgroups:
-            return None  # Parent full
+    def register_node(
+        self,
+        registration: NodeRegistration,
+        signature: str | None = None,
+        timestamp: float | None = None,
+    ) -> bool:
+        if not isinstance(registration.node_id, str) or not registration.node_id.strip():
+            logger.warning("Bootstrap: Rejected registration with empty node_id.")
+            return False
 
-        new_id = str(uuid.uuid4())
-        new_level = parent.level - 1  # Logic error in original code? Groups grow UP or DOWN?
-        # Typically Root is L1, sub is L0? Or Root is L1 and Parents are L2?
-        # Re-reading: "group.level = preferred_level". Usually L1 is base.
-        # But _create_child_group implies going DOWN?
-        # Wait, the code says "parent.level - 1". So children have LOWER level.
-        # But usually L1 is the lowest user group.
-        # Let's assume standard hierarchy: L1 (Users) -> L2 (Reps) -> L3 (System).
-        # In that case, creating a CHILD group usually implies a subgroup?
-        # Actually, in this system, groups split horizontally, and representatives form HIGHER level groups.
-        # So _create_child_group might be a misnomer or for specific logic.
-        # Let's stick to the existing logic but add naming.
+        # Prevent public-key takeover for an already registered node_id
+        existing_peer = self._find_peer_case_insensitive(registration.node_id)
+        if existing_peer is not None and is_valid_pem_public_key(existing_peer.public_key):
+            incoming_pk = (
+                registration.public_key.strip()
+                if isinstance(registration.public_key, str)
+                else ""
+            )
+            if incoming_pk != existing_peer.public_key.strip():
+                logger.warning(
+                    f"Bootstrap: Rejected public-key takeover attempt for node {registration.node_id}"
+                )
+                return False
 
-        new_level = parent.level - 1
-        new_group = GroupInfo(
-            new_id,
-            new_level,
-            0,
-            self.group_capacity,
-            parent_id,
-            has_space=True,
-            core_node_ids=[],
-            name=self._generate_group_name(new_level),
-        )
-        self._groups[new_id] = new_group
-        self._group_members[new_id] = set()
-        self._pending_joins[new_id] = []
-        self._last_update = datetime.now()
+        # Verify optional registration signature when provided
+        if signature is not None:
+            if not is_valid_pem_public_key(registration.public_key):
+                logger.warning(
+                    f"Bootstrap: Rejected signed registration for {registration.node_id}: invalid PEM public_key"
+                )
+                return False
+            ok, reason = verify_bootstrap_request_signature(
+                node_id=registration.node_id,
+                action="register",
+                payload=registration.to_dict(),
+                timestamp=timestamp,
+                signature=signature,
+                public_key=registration.public_key,
+            )
+            if ok is not True:
+                logger.warning(
+                    f"Bootstrap: Rejected registration for {registration.node_id}: {reason}"
+                )
+                return False
 
-        # Persist
-        self.storage.upsert_group(new_group)
-
-        return new_group
-
-    def register_node(self, registration: NodeRegistration) -> bool:
         # 1. Update/Create Peer representation (metadata only)
         self._peers[registration.node_id] = PeerAddress(
             node_id=registration.node_id,
@@ -256,6 +276,9 @@ class BootstrapService:
                 f"Service: Attempted to unregister unknown node {node_id}. Available IDs (prefix): {available}"
             )
             return False
+
+        # Normalize to exact matched key so all downstream cleanup uses canonical case
+        node_id = target_nid
 
         # 1. Remove from in-memory maps
         # Use the matched target_nid
@@ -427,9 +450,22 @@ class BootstrapService:
             logger.warning(f"Unauthorized core node update: {requester_id} is not a core node.")
             return False
 
-        group.core_node_ids = core_node_ids
+        if not isinstance(core_node_ids, list) or len(core_node_ids) == 0:
+            logger.warning(
+                f"Invalid core node update for Group {group_id}: core_node_ids must be non-empty."
+            )
+            return False
+
+        members = self._group_members.get(group_id, set())
+        if not all(isinstance(cid, str) and cid in members for cid in core_node_ids):
+            logger.warning(
+                f"Invalid core node update for Group {group_id}: some nodes are not group members."
+            )
+            return False
+
+        group.core_node_ids = list(dict.fromkeys(core_node_ids))
         self.storage.upsert_group(group)
-        logger.info(f"Bootstrap: Core nodes updated for Group {group_id}: {core_node_ids}")
+        logger.info(f"Bootstrap: Core nodes updated for Group {group_id}: {group.core_node_ids}")
         return True
 
     def _perform_actual_join(self, target_group_id: str, registration: NodeRegistration) -> bool:
@@ -466,17 +502,17 @@ class BootstrapService:
         # Update space flag
         group.has_space = group.member_count < self.group_capacity
 
-        # Check for Split Trigger
-        split_threshold = community_config.rules.get("organization", {}).get("split_threshold", 26)
-        if group.member_count >= split_threshold:
-            logger.info(
-                f"Bootstrap: Group {target_group_id} reached capacity {group.member_count}. Triggering split."
-            )
-            self._split_group(target_group_id)
-
         # Persist Membership and Group State (Core Nodes, Rankings, Count)
         self.storage.add_group_member(target_group_id, registration.node_id)
         self.storage.upsert_group(group)
+
+        # Check for Split Trigger (v1.1: > 25 members triggers split)
+        split_threshold = community_config.rules.get("organization", {}).get("split_threshold", 25)
+        if group.member_count > split_threshold:
+            logger.info(
+                f"Bootstrap: Group {target_group_id} exceeded split threshold {split_threshold} ({group.member_count} members). Triggering split."
+            )
+            self._split_group(target_group_id)
 
         # Update Node Status to ACTIVE
         if registration.node_id in self._peers:
@@ -599,11 +635,11 @@ class BootstrapService:
                 f"Bootstrap: Node {node_id} elected as rep to L{parent.level} Group {parent_id}"
             )
 
-            # Recursive Split check
+            # Recursive Split check (v1.1: > 25 members triggers split)
             split_threshold = community_config.rules.get("organization", {}).get(
-                "split_threshold", 26
+                "split_threshold", 25
             )
-            if parent.member_count >= split_threshold:
+            if parent.member_count > split_threshold:
                 self._split_group(parent_id)
 
 

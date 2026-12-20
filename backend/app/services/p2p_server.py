@@ -9,7 +9,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from ..p2p_community.bootstrap_client import NodeRegistration
 from ..utils.env_utils import load_dotenv_safe
-from .bootstrap_service import bootstrap_service
+from .bootstrap_service import (
+    bootstrap_service,
+    is_valid_pem_public_key,
+    verify_bootstrap_request_signature,
+)
 
 # Load Environment Variables from .env
 load_dotenv_safe()
@@ -24,7 +28,7 @@ app = FastAPI(title="Bit-Politeia Bootstrap Server")
 # Global tunnel state
 ALLOW_NODE_REMOVAL = os.getenv("BOOTSTRAP_ALLOW_NODE_REMOVAL", "false").lower() == "true"
 FRPS_PROCESS: subprocess.Popen | None = None
-FRPS_TOKEN = os.getenv("FRPS_TOKEN", "bit-politeia-secret-2026")
+FRPS_TOKEN = os.getenv("FRPS_TOKEN", "").strip()
 FRPS_BIND_PORT = int(os.getenv("FRPS_BIND_PORT", "7000"))
 # Public IP of this server for tunnel connections
 PUBLIC_IP = os.getenv("BOOTSTRAP_PUBLIC_IP", "127.0.0.1")
@@ -107,6 +111,11 @@ allowPorts = [
 
 def start_frps():
     global FRPS_PROCESS
+    if not FRPS_TOKEN or not FRPS_TOKEN.strip():
+        logger.warning(
+            "[Tunnel] FRPS_TOKEN is not configured; skipping frps startup (tunnel service disabled)."
+        )
+        return
     frps_path = get_frps_path()
     if not frps_path:
         logger.warning(
@@ -162,6 +171,40 @@ async def get_rules() -> dict[str, Any]:
     return bootstrap_service.get_community_rules()
 
 
+def _require_signed_peer_request(
+    node_id: str,
+    action: str,
+    signed_payload: dict[str, Any],
+    timestamp: Any,
+    signature: Any,
+) -> None:
+    """Fail-closed auth check verifying a peer request against its registered PEM key."""
+    if timestamp is None or not isinstance(signature, str) or not signature.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing required request timestamp or signature",
+        )
+    peer = bootstrap_service._peers.get(node_id)
+    if peer is None or not is_valid_pem_public_key(peer.public_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Node not registered with a valid public key",
+        )
+    ok, reason = verify_bootstrap_request_signature(
+        node_id=node_id,
+        action=action,
+        payload=signed_payload,
+        timestamp=timestamp,
+        signature=signature,
+        public_key=peer.public_key,
+    )
+    if ok is not True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Signature verification failed: {reason}",
+        )
+
+
 @app.post("/register")
 async def register_node(registration: dict = Body(...)) -> dict[str, bool]:
     """Register a new node."""
@@ -175,9 +218,42 @@ async def register_node(registration: dict = Body(...)) -> dict[str, bool]:
             group_id=registration.get("group_id"),
             name=registration.get("name"),
         )
+        if not isinstance(reg_obj.node_id, str) or not reg_obj.node_id.strip():
+            raise HTTPException(status_code=400, detail="node_id required")
+        if not is_valid_pem_public_key(reg_obj.public_key):
+            raise HTTPException(status_code=400, detail="Invalid PEM public_key")
 
-        success = bootstrap_service.register_node(reg_obj)
+        existing = bootstrap_service._find_peer_case_insensitive(reg_obj.node_id)
+        if existing is not None and is_valid_pem_public_key(existing.public_key):
+            if reg_obj.public_key.strip() != existing.public_key.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Public key mismatch for existing node_id",
+                )
+
+        signature = registration.get("signature")
+        timestamp = registration.get("timestamp")
+        if signature is not None:
+            ok, reason = verify_bootstrap_request_signature(
+                node_id=reg_obj.node_id,
+                action="register",
+                payload=reg_obj.to_dict(),
+                timestamp=timestamp,
+                signature=signature,
+                public_key=reg_obj.public_key,
+            )
+            if ok is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Invalid registration signature: {reason}",
+                )
+
+        success = bootstrap_service.register_node(
+            reg_obj, signature=signature, timestamp=timestamp
+        )
         return {"success": success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Registration failed: {e}")
         raise HTTPException(status_code=400, detail=str(e))
@@ -201,6 +277,14 @@ async def approve_node(group_id: str, payload: dict = Body(...)) -> dict[str, bo
     if not node_id or not approver_id:
         raise HTTPException(status_code=400, detail="node_id and approver_id required")
 
+    _require_signed_peer_request(
+        node_id=approver_id,
+        action="approve_join",
+        signed_payload={"group_id": group_id, "node_id": node_id},
+        timestamp=payload.get("timestamp"),
+        signature=payload.get("signature"),
+    )
+
     success = bootstrap_service.approve_node_join(group_id, node_id, approver_id)
     return {"success": success}
 
@@ -213,6 +297,14 @@ async def set_rankings(group_id: str, payload: dict = Body(...)) -> dict[str, bo
     if rankings is None or not requester_id:
         raise HTTPException(status_code=400, detail="rankings and requester_id required")
 
+    _require_signed_peer_request(
+        node_id=requester_id,
+        action="set_rankings",
+        signed_payload={"group_id": group_id, "rankings": rankings},
+        timestamp=payload.get("timestamp"),
+        signature=payload.get("signature"),
+    )
+
     success = bootstrap_service.set_group_rankings(group_id, rankings, requester_id)
     return {"success": success}
 
@@ -224,6 +316,14 @@ async def set_core_nodes(group_id: str, payload: dict = Body(...)) -> dict[str, 
     requester_id = payload.get("requester_id")
     if core_nodes is None or not requester_id:
         raise HTTPException(status_code=400, detail="core_nodes and requester_id required")
+
+    _require_signed_peer_request(
+        node_id=requester_id,
+        action="set_core_nodes",
+        signed_payload={"group_id": group_id, "core_nodes": core_nodes},
+        timestamp=payload.get("timestamp"),
+        signature=payload.get("signature"),
+    )
 
     success = bootstrap_service.update_group_core_nodes(group_id, core_nodes, requester_id)
     return {"success": success}
@@ -239,9 +339,23 @@ async def get_candidates(group_id: str) -> dict[str, list[str]]:
 @app.post("/tunnel/v1/request")
 async def request_tunnel(payload: dict = Body(...)) -> dict[str, Any]:
     """Allocate a tunnel port and return frps connection info."""
+    if not FRPS_TOKEN or not FRPS_TOKEN.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tunnel service disabled: FRPS_TOKEN not configured",
+        )
+
     node_id = payload.get("node_id")
     if not node_id:
         raise HTTPException(status_code=400, detail="node_id required")
+
+    _require_signed_peer_request(
+        node_id=node_id,
+        action="tunnel_request",
+        signed_payload={},
+        timestamp=payload.get("timestamp"),
+        signature=payload.get("signature"),
+    )
 
     port = bootstrap_service.allocate_tunnel_port(node_id)
     if not port:
@@ -295,12 +409,21 @@ from .relay_manager import relay_manager
 
 
 @app.websocket("/ws/relay/{node_id}")
-async def websocket_relay(websocket: WebSocket, node_id: str):
+async def websocket_relay(
+    websocket: WebSocket,
+    node_id: str,
+    timestamp: str | None = None,
+    signature: str | None = None,
+):
     """
     WebSocket endpoint for P2P relay.
     Nodes connect here to receive messages when they are behind NAT.
     """
-    await relay_manager.connect(node_id, websocket)
+    connected = await relay_manager.connect(
+        node_id, websocket, timestamp=timestamp, signature=signature
+    )
+    if not connected:
+        return
     try:
         while True:
             data = await websocket.receive_text()
@@ -352,10 +475,10 @@ async def websocket_relay(websocket: WebSocket, node_id: str):
                 logger.warning(f"Relay: Received invalid JSON from {node_id}")
 
     except WebSocketDisconnect:
-        relay_manager.disconnect(node_id)
+        relay_manager.disconnect(node_id, websocket=websocket)
     except Exception as e:
         logger.error(f"Relay Error for {node_id}: {e}")
-        relay_manager.disconnect(node_id)
+        relay_manager.disconnect(node_id, websocket=websocket)
 
 
 def run_server():

@@ -7,12 +7,14 @@ before cryptographic verification, governance ingestion, or gossip forwarding.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
 import time
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
+from typing import Any
 
 UTC = timezone.utc
 
@@ -23,6 +25,34 @@ DEFAULT_MAX_CACHE_SIZE = 10000
 DEFAULT_MAX_CLOCK_SKEW_SECONDS = 600.0
 DEFAULT_RATE_LIMIT_MAX = 60
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60.0
+
+
+def canonical_json(
+    payload: Any,
+    *,
+    ensure_ascii: bool = True,
+    default_str: bool = False,
+) -> str:
+    """Serialize payload into deterministic canonical JSON."""
+    if default_str:
+        return json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=ensure_ascii,
+            default=str,
+        )
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=ensure_ascii,
+    )
+
+
+def is_valid_pem(public_key: Any) -> bool:
+    """Return True if value looks like a PEM-encoded public key string."""
+    return isinstance(public_key, str) and public_key.strip().startswith("-----BEGIN")
 
 
 def _read_env_int(name: str, default: int) -> int:

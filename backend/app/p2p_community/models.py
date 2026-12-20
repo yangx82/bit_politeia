@@ -1,13 +1,27 @@
 import datetime
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+MAX_INBOX_SIZE = 500
+MAX_RECENT_INBOX_IDS = 2000
+
 
 class Group:
-    def __init__(self, group_id: str, level: int, parent_id: str | None = None, name: str = None):
+    def __init__(
+        self,
+        group_id: str,
+        level: int,
+        parent_id: str | None = None,
+        name: str | None = None,
+        max_subgroups: int = 7,
+        status: str = "active",
+        merged_into: str | None = None,
+        split_children: list[str] | None = None,
+    ):
         self.group_id = group_id
         self.name = name or group_id
         self.level = level
@@ -15,7 +29,10 @@ class Group:
         self.child_ids: list[str] = []
         self.members: set[str] = set()  # Set of Node IDs
         self.core_node_ids: list[str] = []  # Set of Core Node IDs (Governance)
-        self.max_subgroups = 3  # Default max subgroups
+        self.max_subgroups = max_subgroups  # Default 7 matching v1.1 (7^10-1)/6*25
+        self.status: str = status  # "active" | "merged" | "split_archived"
+        self.merged_into: str | None = merged_into
+        self.split_children: list[str] = list(split_children) if split_children else []
 
     def add_member(self, node_id: str):
         self.members.add(node_id)
@@ -34,11 +51,19 @@ class Group:
             self.members.remove(node_id)
 
     def add_child(self, group_id: str) -> bool:
-        """Add a child group if under capacity."""
+        """Add a child group if under capacity (ignores duplicates)."""
+        if group_id in self.child_ids:
+            return True
         if len(self.child_ids) < self.max_subgroups:
             self.child_ids.append(group_id)
             return True
         return False
+
+    def is_adjacent_to(self, other: "Group") -> bool:
+        """Return True if this group and `other` share a direct parent-child link."""
+        if other is None or other.group_id == self.group_id:
+            return False
+        return self.parent_id == other.group_id or other.parent_id == self.group_id
 
     def remove_child(self, group_id: str):
         if group_id in self.child_ids:
@@ -53,6 +78,10 @@ class Group:
             "child_ids": self.child_ids,
             "members": list(self.members),
             "core_node_ids": self.core_node_ids,
+            "max_subgroups": self.max_subgroups,
+            "status": self.status,
+            "merged_into": self.merged_into,
+            "split_children": list(self.split_children),
         }
 
     def __repr__(self):
@@ -74,7 +103,7 @@ class Node:
         self.inbox: list[dict] = []
         self.message_handler: Callable[[dict[str, Any]], Any] | None = None
         self.last_seen: datetime.datetime | None = None
-        self.recent_inbox_ids: set[str] = set()  # Runtime deduplication for in-flight messages
+        self.recent_inbox_ids: OrderedDict[str, None] = OrderedDict()  # Bounded FIFO deduplication for in-flight messages
 
     @property
     def is_online(self) -> bool:
@@ -104,6 +133,21 @@ class Node:
             "group_ids": list(self.group_ids),
             "is_online": self.is_online,
         }
+
+    def sync_level_from_groups(self) -> int:
+        """Compute and update node level as the highest level among its current groups."""
+        highest = 0
+        for gid in self.group_ids:
+            grp = None
+            if self.network_manager:
+                if hasattr(self.network_manager, "get_group"):
+                    grp = self.network_manager.get_group(gid)
+                elif hasattr(self.network_manager, "groups"):
+                    grp = self.network_manager.groups.get(gid)
+            if grp is not None and isinstance(getattr(grp, "level", None), int):
+                highest = max(highest, grp.level)
+        self.level = highest if highest > 0 else 1
+        return self.level
 
     def set_message_handler(self, handler: Callable[[dict[str, Any]], Any]):
         """Set a handler to intercept messages. Return True to stop default processing."""
@@ -187,6 +231,19 @@ class Node:
         # 2. SECURITY: Mandatory Signature Verification for signed payloads
         # We verify if signature is present and it's a standard P2P message
         if msg_data.get("signature") and sender_id:
+            msg_type_lower = str(msg_data.get("message_type", "")).lower()
+            is_governance = msg_type_lower in (
+                "proposal",
+                "vote",
+                "election",
+                "topic_closure",
+                "consensus_report",
+                "review_card",
+                "block_summary",
+                "tx_settlement",
+                "reputation_eval",
+                "hierarchy_event",
+            )
             try:
                 from .message_protocol import SignedMessage
 
@@ -206,9 +263,6 @@ class Node:
 
                 public_key = sender_node.public_key if sender_node else ""
                 has_pem_key = bool(public_key and public_key.strip().startswith("-----BEGIN"))
-
-                msg_type_lower = str(msg_data.get("message_type", "")).lower()
-                is_governance = msg_type_lower in ("proposal", "vote", "election", "topic_closure")
 
                 if has_pem_key and self.network_manager and hasattr(self.network_manager, "message_protocol"):
                     is_valid = self.network_manager.message_protocol.verify_message(msg_obj, public_key)
@@ -230,27 +284,26 @@ class Node:
                     msg_data["signature_verified"] = False
                     if is_governance:
                         logger.warning(
-                            f"[Security] Public key for node {sender_id[:8]} not available to verify governance message {m_id}. Ingesting with unverified flag."
+                            f"[Security] Public key for node {sender_id[:8]} not available to verify governance message {m_id}. Dropping."
                         )
+                        return
                     else:
                         logger.info(
                             f"[Security] Public key for node {sender_id[:8]} not in topology yet. Ingesting with basic integrity check."
                         )
             except Exception as ve:
                 logger.error(f"[Security] Failed to verify message {m_id}: {ve}")
+                if is_governance:
+                    return
 
         # 3. Deduplication (Write-level)
         if m_id:
             if m_id in self.recent_inbox_ids:
                 logger.debug(f"Duplicate P2P message {m_id} ignored at receive stage.")
                 return
-            self.recent_inbox_ids.add(m_id)
-
-            # Keep set size reasonable
-            if len(self.recent_inbox_ids) > 1000:
-                # Simple cleanup: Clear and restart window
-                if len(self.recent_inbox_ids) > 2000:
-                    self.recent_inbox_ids.clear()
+            self.recent_inbox_ids[m_id] = None
+            while len(self.recent_inbox_ids) > MAX_RECENT_INBOX_IDS:
+                self.recent_inbox_ids.popitem(last=False)
 
         # Check for relay/system control messages
         if msg_data.get("type") == "SYSTEM_ERROR" or msg_data.get("error_code") == "DELIVERY_FAILED":
@@ -283,6 +336,8 @@ class Node:
                 logger.error(f"Error in message handler: {e}")
 
         self.inbox.append(msg_data)
+        if len(self.inbox) > MAX_INBOX_SIZE:
+            del self.inbox[:-MAX_INBOX_SIZE]
 
         # Persist to disk inbox for resumption
         try:

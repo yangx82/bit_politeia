@@ -8,6 +8,8 @@ try:
 except ImportError:
     httpx = None
 
+from .bootstrap_client import sign_bootstrap_request
+
 logger = logging.getLogger(__name__)
 
 
@@ -17,27 +19,43 @@ class TunnelClient:
     Requests tunnel allocation from the Bootstrap Server and maintains the tunnel.
     """
 
-    def __init__(self, bootstrap_url: str, node_id: str, local_port: int = 8000):
+    def __init__(
+        self,
+        bootstrap_url: str,
+        node_id: str,
+        local_port: int = 8000,
+        crypto_service=None,
+    ):
         self.bootstrap_url = bootstrap_url.rstrip("/")
         self.node_id = node_id
         self.local_port = local_port
+        self.crypto_service = crypto_service
         self.process: subprocess.Popen | None = None
         self.config: dict[str, Any] | None = None
 
-    async def request_tunnel(self) -> bool:
+    async def request_tunnel(self, crypto_service=None) -> bool:
         """Request a tunnel from the Bootstrap Server."""
         logger.info(f"[Tunnel] Requesting tunnel for node {self.node_id} from {self.bootstrap_url}")
 
         # Respect AGENT_BOOTSTRAP_VERIFY setting
-        import os
-
         verify_ssl = os.getenv("AGENT_BOOTSTRAP_VERIFY", "true").lower() == "true"
+
+        body: dict[str, Any] = {"node_id": self.node_id}
+        signer = crypto_service if crypto_service is not None else self.crypto_service
+        signed = sign_bootstrap_request(
+            self.node_id,
+            "tunnel_request",
+            {},
+            crypto_service=signer,
+        )
+        if signed is not None:
+            body["timestamp"], body["signature"] = signed
 
         try:
             if httpx:
                 async with httpx.AsyncClient(timeout=10.0, verify=verify_ssl, trust_env=False) as client:
                     resp = await client.post(
-                        f"{self.bootstrap_url}/tunnel/v1/request", json={"node_id": self.node_id}
+                        f"{self.bootstrap_url}/tunnel/v1/request", json=body
                     )
                     if resp.status_code == 200:
                         data = resp.json()
@@ -47,7 +65,9 @@ class TunnelClient:
                                 f"[Tunnel] Tunnel allocated: Remote Port {self.config.get('remote_port')}"
                             )
                             return True
-                logger.error(f"[Tunnel] Request failed with status {resp.status_code}: {resp.text}")
+                    logger.error(
+                        f"[Tunnel] Request failed with status {resp.status_code}: {resp.text}"
+                    )
         except Exception as e:
             logger.error(f"[Tunnel] Connection error while requesting tunnel: {e}")
         return False

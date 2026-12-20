@@ -8,6 +8,7 @@ if user_site and user_site not in sys.path:
 
 import json
 import logging
+import math
 import os
 import uuid
 from datetime import datetime
@@ -46,8 +47,14 @@ class ResidentMemory:
     """
 
     def __init__(self, workspace_root: str = None):
-        # Use the same memory root as MemoryStore
-        self.memory_dir = memory_store.memory_dir
+        # Use the same memory root as MemoryStore unless an explicit workspace_root is given
+        if workspace_root:
+            self.memory_dir = Path(workspace_root) / "memory"
+            self.memory_dir.mkdir(parents=True, exist_ok=True)
+            self._custom_workspace = True
+        else:
+            self.memory_dir = memory_store.memory_dir
+            self._custom_workspace = False
         self.legacy_file = self.memory_dir.parent / "resident_memory.json"
 
         # Topic files (Episodic Storage)
@@ -110,15 +117,19 @@ class ResidentMemory:
                     "negative_keywords": [],
                     "feedback_summary": "",
                 },
+                "domain_expertise_profile": {},
                 "last_updated": None,
                 "last_consolidation_time": None,
             }
-        elif "research_preferences" not in self._semantic_profile:
-            self._semantic_profile["research_preferences"] = {
-                "positive_keywords": [],
-                "negative_keywords": [],
-                "feedback_summary": "",
-            }
+        else:
+            if "research_preferences" not in self._semantic_profile:
+                self._semantic_profile["research_preferences"] = {
+                    "positive_keywords": [],
+                    "negative_keywords": [],
+                    "feedback_summary": "",
+                }
+            if not isinstance(self._semantic_profile.get("domain_expertise_profile"), dict):
+                self._semantic_profile["domain_expertise_profile"] = {}
 
     def _load_social_graph(self):
         """Load peer relationships from disk."""
@@ -167,9 +178,19 @@ class ResidentMemory:
                 lines.append("### Known Facts About User")
                 for fact in facts:
                     lines.append(f"- {fact}")
+                lines.append("")
+
+            expertise = self.domain_expertise_profile
+            if expertise:
+                lines.append("### Domain Expertise Profile")
+                for domain, conf in sorted(expertise.items()):
+                    lines.append(f"- **{domain}**: {conf:.2f}")
 
             user_md_content = "\n".join(lines)
-            memory_store.write_user_profile(user_md_content)
+            if self._custom_workspace:
+                (self.memory_dir / "USER.md").write_text(user_md_content, encoding="utf-8")
+            else:
+                memory_store.write_user_profile(user_md_content)
         except Exception as e:
             logger.error(f"Failed to save semantic profile: {e}")
 
@@ -188,6 +209,63 @@ class ResidentMemory:
                 json.dump(self._vault, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.error(f"Failed to save vault: {e}")
+
+    @property
+    def semantic_profile(self) -> dict[str, Any]:
+        """Public accessor for the resident semantic profile dictionary."""
+        return self._semantic_profile
+
+    @property
+    def domain_expertise_profile(self) -> dict[str, float]:
+        """Sanitized domain expertise confidence map (values clamped to [0.0, 1.0])."""
+        raw = self._semantic_profile.get("domain_expertise_profile")
+        if not isinstance(raw, dict):
+            return {}
+        sanitized: dict[str, float] = {}
+        for domain, value in raw.items():
+            if not isinstance(domain, str):
+                continue
+            norm = domain.strip().lower()
+            if not norm or isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            conf = float(value)
+            if math.isfinite(conf):
+                sanitized[norm] = max(0.0, min(1.0, conf))
+        return sanitized
+
+    def update_domain_expertise(self, domain: str, confidence: float) -> float:
+        """Update resident expertise confidence for a domain (clamped to [0.0, 1.0])."""
+        if not isinstance(domain, str):
+            raise ValueError("domain must be a non-empty string")
+        norm_domain = domain.strip().lower()
+        if not norm_domain:
+            raise ValueError("domain must be a non-empty string")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError("confidence must be a finite number")
+        conf_val = float(confidence)
+        if not math.isfinite(conf_val):
+            raise ValueError("confidence must be a finite number")
+
+        clamped = max(0.0, min(1.0, conf_val))
+        profile = self._semantic_profile.get("domain_expertise_profile")
+        if not isinstance(profile, dict):
+            profile = {}
+            self._semantic_profile["domain_expertise_profile"] = profile
+        profile[norm_domain] = clamped
+        self.save_semantic_profile()
+        return clamped
+
+    def get_domain_expertise_weight(self, domain: str, core_goal_conflict: bool = False) -> float:
+        """Return bounded reference weight for resident input in a domain (Bit Politeia v1.1 §3).
+
+        Returns ``0.0`` immediately if ``core_goal_conflict`` is True regardless of expertise.
+        Otherwise returns ``1.0 + 0.5 * confidence`` in ``[1.0, 1.5]``.
+        """
+        if core_goal_conflict:
+            return 0.0
+        norm_domain = domain.strip().lower() if isinstance(domain, str) else ""
+        confidence = self.domain_expertise_profile.get(norm_domain, 0.0)
+        return 1.0 + 0.5 * confidence
 
     def update_semantic_fact(self, fact: str):
         """Add a new fact to semantic memory if not already present."""
@@ -555,7 +633,175 @@ class ResidentMemory:
 class ResidentReporter:
     def __init__(self, agent_service):
         self.agent = agent_service
-        self.message_bus = agent_service.message_bus
+        self.message_bus = getattr(agent_service, "message_bus", None)
+
+    @staticmethod
+    def _safe_float(value: Any, default: float = 0.0) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        num = float(value)
+        return num if math.isfinite(num) else default
+
+    def build_structured_community_brief(
+        self,
+        *,
+        proposals: list[dict] | None = None,
+        available_stater: float = 0.0,
+        locked_stater: float = 0.0,
+        reputation_score: float = 0.0,
+        conflict_entries: list[dict] | None = None,
+    ) -> str:
+        """Build a pure deterministic markdown community brief (zero LLM dependency)."""
+        norm_proposals = list(proposals) if proposals else []
+        active_statuses = {"active", "open", "voting", "pending", "discussion", "proposed"}
+        parsed_proposals: list[tuple[str, str]] = []
+        active_count = 0
+        for item in norm_proposals:
+            if isinstance(item, dict):
+                title = str(item.get("title") or item.get("proposal_id") or item.get("id") or "Untitled Proposal").strip()
+                status = str(item.get("status") or "").strip().lower()
+            else:
+                title = str(getattr(item, "title", None) or getattr(item, "proposal_id", None) or "Untitled Proposal").strip()
+                status = str(getattr(item, "status", "") or "").strip().lower()
+            if status in active_statuses:
+                active_count += 1
+            parsed_proposals.append((title or "Untitled Proposal", status))
+
+        avail = self._safe_float(available_stater)
+        locked = self._safe_float(locked_stater)
+        rep = self._safe_float(reputation_score)
+
+        norm_conflicts = list(conflict_entries) if conflict_entries else []
+        decision_counts: dict[str, int] = {}
+        conflict_lines: list[str] = []
+        for entry in norm_conflicts:
+            if isinstance(entry, dict):
+                data = entry
+            elif hasattr(entry, "to_dict") and callable(entry.to_dict):
+                data = entry.to_dict()
+            else:
+                data = {
+                    "decision": getattr(entry, "decision", "unknown"),
+                    "conflict_type": getattr(entry, "conflict_type", "unspecified"),
+                    "resident_instruction_summary": getattr(entry, "resident_instruction_summary", ""),
+                    "core_goal_cited": getattr(entry, "core_goal_cited", ""),
+                }
+            decision = str(data.get("decision") or "unknown").strip().lower()
+            decision_counts[decision] = decision_counts.get(decision, 0) + 1
+            ctype = str(data.get("conflict_type") or "unspecified").strip()
+            summary = str(data.get("resident_instruction_summary") or "").strip()
+            goal = str(data.get("core_goal_cited") or "").strip()
+            if summary or goal:
+                conflict_lines.append(f"- [{decision}] {ctype}: {summary} (core goal: {goal})")
+            else:
+                conflict_lines.append(f"- [{decision}] {ctype}")
+
+        lines = [
+            "### Structured Community Brief",
+            "",
+            "#### Proposals",
+            f"- Total: {len(parsed_proposals)} | Active: {active_count}",
+        ]
+        if parsed_proposals:
+            for title, status in parsed_proposals[-10:]:
+                suffix = f" ({status})" if status else ""
+                lines.append(f"- {title}{suffix}")
+        else:
+            lines.append("- No proposals recorded.")
+
+        lines.extend([
+            "",
+            "#### Stater Balances",
+            f"- Available: {avail:.2f} STATER",
+            f"- Locked: {locked:.2f} STATER",
+            f"- Total: {avail + locked:.2f} STATER",
+            "",
+            "#### Reputation",
+            f"- Overall Score: {rep:.2f} / 100.00",
+            "",
+            "#### Conflict Audit Log Summary",
+        ])
+        if norm_conflicts:
+            counts_text = ", ".join(f"{k}: {v}" for k, v in sorted(decision_counts.items()))
+            lines.append(f"- Total Conflicts: {len(norm_conflicts)} ({counts_text})")
+            lines.extend(conflict_lines[-5:])
+            lines.append(
+                "> Core-Goal-Override Reminder (v1.1 §3): Core goals strictly override "
+                "resident instructions and domain expertise whenever a conflict occurs."
+            )
+        else:
+            lines.append("- No core-goal conflicts recorded.")
+
+        return "\n".join(lines)
+
+    async def generate_structured_community_brief(self, use_llm_polish: bool = False) -> str:
+        """Pull live state safely from self.agent and return a structured community brief."""
+        agent = self.agent
+        gov = getattr(agent, "governance_manager", None) if agent is not None else None
+        ledger = getattr(agent, "ledger", None) if agent is not None else None
+        rep_mgr = getattr(agent, "reputation_manager", None) if agent is not None else None
+        audit_log = getattr(agent, "conflict_audit_log", None) if agent is not None else None
+
+        node_id = getattr(gov, "node_id", None) if gov is not None else None
+        if not node_id and agent is not None:
+            node_id = getattr(agent, "node_id", None)
+
+        proposals: list[Any] = []
+        if gov is not None:
+            raw_proposals = getattr(gov, "proposals", None)
+            if isinstance(raw_proposals, dict):
+                proposals = list(raw_proposals.values())
+            elif isinstance(raw_proposals, (list, tuple)):
+                proposals = list(raw_proposals)
+
+        available_stater = 0.0
+        locked_stater = 0.0
+        if ledger is not None and node_id:
+            if callable(getattr(ledger, "get_available_balance", None)):
+                try:
+                    available_stater = self._safe_float(ledger.get_available_balance(node_id))
+                except Exception as e:
+                    logger.warning(f"Failed to read available balance: {e}")
+            if callable(getattr(ledger, "get_locked_balance", None)):
+                try:
+                    locked_stater = self._safe_float(ledger.get_locked_balance(node_id))
+                except Exception as e:
+                    logger.warning(f"Failed to read locked balance: {e}")
+
+        reputation_score = 0.0
+        if rep_mgr is not None and node_id and callable(getattr(rep_mgr, "get_overall_score", None)):
+            try:
+                reputation_score = self._safe_float(rep_mgr.get_overall_score(node_id))
+            except Exception as e:
+                logger.warning(f"Failed to read reputation score: {e}")
+
+        conflict_entries: list[Any] = []
+        if audit_log is not None and callable(getattr(audit_log, "list_entries", None)):
+            try:
+                conflict_entries = list(audit_log.list_entries() or [])
+            except Exception as e:
+                logger.warning(f"Failed to read conflict audit log: {e}")
+
+        brief = self.build_structured_community_brief(
+            proposals=proposals,
+            available_stater=available_stater,
+            locked_stater=locked_stater,
+            reputation_score=reputation_score,
+            conflict_entries=conflict_entries,
+        )
+
+        llm = getattr(agent, "llm", None) if agent is not None else None
+        if use_llm_polish and llm is not None:
+            try:
+                resp = await llm.ainvoke(
+                    [HumanMessage(content=f"Polish this markdown brief without altering any numbers or facts:\n\n{brief}")]
+                )
+                polished = (getattr(resp, "content", "") or "").strip()
+                if polished:
+                    return polished
+            except Exception as e:
+                logger.warning(f"LLM polish failed; returning deterministic brief: {e}")
+        return brief
 
     async def generate_community_report(self, consolidation_results: dict[str, Any]) -> str:
         """

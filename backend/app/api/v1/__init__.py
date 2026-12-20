@@ -1,6 +1,8 @@
+import hmac
 import logging
+import os
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from ...models.schemas import (
     AgentStatus,
@@ -17,16 +19,50 @@ from ...services.crypto_service import crypto_service
 
 logger = logging.getLogger(__name__)
 
+_LOCAL_API_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+async def verify_local_api_auth(request: Request) -> None:
+    """Protect local control/admin/mutation/debug API endpoints.
+
+    - If GATEWAY_TOKEN or AGENT_API_TOKEN is configured: require matching token
+      via `Authorization: Bearer <token>` or `X-API-Token` (401 on mismatch/missing).
+    - Otherwise: allow loopback clients only (403 for remote IPs).
+    """
+    expected = (os.getenv("GATEWAY_TOKEN") or os.getenv("AGENT_API_TOKEN") or "").strip()
+
+    if expected:
+        token: str | None = None
+        auth_header = request.headers.get("authorization")
+        if auth_header:
+            scheme, _, credentials = auth_header.partition(" ")
+            if scheme.lower() == "bearer" and credentials.strip():
+                token = credentials.strip()
+        if not token:
+            x_token = request.headers.get("x-api-token")
+            if x_token and x_token.strip():
+                token = x_token.strip()
+
+        if not token or not hmac.compare_digest(token, expected):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return
+
+    client_host = request.client.host if request.client else None
+    if client_host not in _LOCAL_API_HOSTS:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
 router = APIRouter()
+protected_router = APIRouter(dependencies=[Depends(verify_local_api_auth)])
 logger.info(f"API v1 router loaded from {__file__}")
 print(f"[*] API v1 router loaded from {__file__}", flush=True)
 
 
-@router.post("/config", response_model=AgentStatus)
+@protected_router.post("/config", response_model=AgentStatus)
 async def configure_agent(request: ConfigRequest):
-    log_msg = f"Received ConfigRequest: {request.dict()}"
-    logger.info(log_msg)
-    print(f"\n>>> DEBUG: {log_msg}\n")  # Guaranteed to show in stdout
+    safe_data = request.model_dump()
+    safe_data["api_key"] = "***" if safe_data.get("api_key") else ""
+    logger.info(f"Received ConfigRequest: {safe_data}")
     # Safely get research_field and bootstrap_url with fallback to avoid crash
     rf = getattr(request, "research_field", "AI Governance")
     bu = getattr(request, "bootstrap_url", "http://localhost:8000")
@@ -48,12 +84,12 @@ async def configure_agent(request: ConfigRequest):
     return await get_status()
 
 
-@router.post("/chat/instruction", response_model=Message)
+@protected_router.post("/chat/instruction", response_model=Message)
 async def send_instruction(request: ChatRequest):
     return await agent_service.process_user_instruction(request.content)
 
 
-@router.post("/agent/steer")
+@protected_router.post("/agent/steer")
 async def steer_agent(payload: dict = Body(...)) -> dict:
     """
     In-flight Steering & Interrupt Endpoint (/steer).
@@ -71,7 +107,7 @@ async def steer_agent(payload: dict = Body(...)) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/history", response_model=list[Message])
+@protected_router.get("/history", response_model=list[Message])
 async def get_history():
     history = await agent_service.get_history()
     # DEBUG: Print last few messages to check chat_id/sender format
@@ -82,7 +118,7 @@ async def get_history():
     return history
 
 
-@router.get("/history/search", response_model=list[Message])
+@protected_router.get("/history/search", response_model=list[Message])
 async def search_history(q: str = None, date_from: str = None, date_to: str = None):
     return await agent_service.search_history(q, date_from, date_to)
 
@@ -92,7 +128,7 @@ async def receive_p2p_message(message: P2PMessage) -> dict:
     return await agent_service.receive_p2p_message(message)
 
 
-@router.get("/debug/inbox")
+@protected_router.get("/debug/inbox")
 async def debug_inbox() -> dict:
     """Debug: Get current contents of P2P inbox."""
     from ...services.p2p_service import p2p_service
@@ -103,19 +139,19 @@ async def debug_inbox() -> dict:
 
 
 # Frontend P2P Endpoints
-@router.get("/p2p/peers")
+@protected_router.get("/p2p/peers")
 async def get_peers() -> list:
     """Get list of connected P2P nodes."""
     return await agent_service.get_peers()
 
 
-@router.get("/p2p/groups")
+@protected_router.get("/p2p/groups")
 async def get_groups() -> list:
     """Get list of P2P groups."""
     return await agent_service.get_groups()
 
 
-@router.post("/p2p/send")
+@protected_router.post("/p2p/send")
 async def send_p2p_message(payload: dict = Body(...)) -> dict:
     """Send a P2P message to a node or group."""
     target_id = payload.get("target_id")
@@ -152,20 +188,20 @@ async def send_p2p_message(payload: dict = Body(...)) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/archive/chain")
+@protected_router.get("/archive/chain")
 async def get_archive_chain() -> list:
     """Get the local blockchain archive."""
     return await agent_service.get_archive_chain()
 
 
-@router.post("/archive/generate")
+@protected_router.post("/archive/generate")
 async def generate_archive_block() -> dict:
     """Manually trigger generation of a new archive block."""
     result = await agent_service.run_archiving()
     return {"message": result}
 
 
-@router.get("/status", response_model=AgentStatus)
+@protected_router.get("/status", response_model=AgentStatus)
 async def get_status() -> AgentStatus:
     status = await agent_service.get_status()
     # Inject Public Key from Crypto Service
@@ -176,13 +212,13 @@ async def get_status() -> AgentStatus:
 from ...models.schemas import ElectionModel, ProposalCreateRequest, ProposalModel, VoteRequest
 
 
-@router.get("/governance/proposals", response_model=list[dict])
+@protected_router.get("/governance/proposals", response_model=list[dict])
 async def get_proposals():
     """Get all proposals."""
     return await agent_service.get_proposals()
 
 
-@router.post("/governance/proposals")
+@protected_router.post("/governance/proposals")
 async def create_proposal(request: ProposalCreateRequest) -> dict:
     """Send a suggestion to the agent to create a new proposal."""
     instruction = (
@@ -200,13 +236,13 @@ async def create_proposal(request: ProposalCreateRequest) -> dict:
     }
 
 
-@router.get("/governance/elections", response_model=list[dict])
+@protected_router.get("/governance/elections", response_model=list[dict])
 async def get_elections() -> list:
     """Get active elections."""
     return await agent_service.get_elections()
 
 
-@router.post("/governance/vote")
+@protected_router.post("/governance/vote")
 async def cast_vote(request: VoteRequest) -> dict:
     """Send a suggestion to the agent to cast a vote."""
     vote_str = "Approve" if request.approval else "Reject"
@@ -224,7 +260,7 @@ async def cast_vote(request: VoteRequest) -> dict:
     }
 
 
-@router.delete("/governance/proposals/{proposal_id}")
+@protected_router.delete("/governance/proposals/{proposal_id}")
 async def delete_proposal(proposal_id: str) -> dict:
     """Remove a proposal and its associated election."""
     success = await agent_service.delete_proposal(proposal_id)
@@ -234,7 +270,7 @@ async def delete_proposal(proposal_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Proposal not found")
 
 
-@router.delete("/governance/elections/{election_id}")
+@protected_router.delete("/governance/elections/{election_id}")
 async def delete_election(election_id: str) -> dict:
     """Remove a specific election."""
     success = await agent_service.delete_election(election_id)
@@ -245,7 +281,7 @@ async def delete_election(election_id: str) -> dict:
 
 
 # Research Publication Endpoints
-@router.post("/research/publish")
+@protected_router.post("/research/publish")
 async def publish_research(request: ResearchPublishRequest) -> dict:
     """Publish a new research paper for evaluation."""
     try:
@@ -264,13 +300,13 @@ async def publish_research(request: ResearchPublishRequest) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/research/proposals")
+@protected_router.get("/research/proposals")
 async def list_research_proposals(group_id: str = None) -> list[dict]:
     """List all research proposals with optional group filtering."""
     return await agent_service.get_research_proposals(group_id=group_id)
 
 
-@router.get("/research/proposals/{election_id}")
+@protected_router.get("/research/proposals/{election_id}")
 async def get_research_proposal(election_id: str) -> dict:
     """Get detailed information about a research proposal."""
     proposal = await agent_service.get_research_proposal(election_id)
@@ -279,7 +315,7 @@ async def get_research_proposal(election_id: str) -> dict:
     return proposal
 
 
-@router.post("/research/evaluate/{election_id}")
+@protected_router.post("/research/evaluate/{election_id}")
 async def evaluate_research(election_id: str, request: ResearchEvaluateRequest) -> dict:
     """Submit an evaluation for a research publication."""
     success, message = await agent_service.submit_research_evaluation(
@@ -294,7 +330,7 @@ async def evaluate_research(election_id: str, request: ResearchEvaluateRequest) 
         raise HTTPException(status_code=400, detail=message)
 
 
-@router.post("/evolution/trigger")
+@protected_router.post("/evolution/trigger")
 async def trigger_evolution() -> dict:
     """Trigger a full closed-loop evolution cycle on the running backend."""
     import asyncio
@@ -302,7 +338,7 @@ async def trigger_evolution() -> dict:
     return {"status": "started", "message": "Closed-loop evolution cycle initiated."}
 
 
-@router.get("/evolution/aips")
+@protected_router.get("/evolution/aips")
 async def get_evolution_aips() -> list[dict]:
     """Get all AIP proposals with details."""
     try:
@@ -313,7 +349,7 @@ async def get_evolution_aips() -> list[dict]:
         return []
 
 
-@router.post("/evolution/aips/{aip_id}/broadcast")
+@protected_router.post("/evolution/aips/{aip_id}/broadcast")
 async def broadcast_evolution_aip(aip_id: str) -> dict:
     """Broadcast an AIP proposal to the P2P community."""
     try:
@@ -336,7 +372,7 @@ async def broadcast_evolution_aip(aip_id: str) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/evolution/aips/{aip_id}/apply_and_create_pr")
+@protected_router.post("/evolution/aips/{aip_id}/apply_and_create_pr")
 async def apply_and_create_pr_endpoint(aip_id: str) -> dict:
     """Physically apply code patch, create branch, push, and submit GitHub PR."""
     try:
@@ -359,7 +395,7 @@ async def apply_and_create_pr_endpoint(aip_id: str) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/evolution/requests")
+@protected_router.post("/evolution/requests")
 async def create_evolution_request(payload: dict = Body(...)) -> dict:
     """Enqueue an explicit Resident evolution request (highest signal priority)."""
     title = str(payload.get("title") or "").strip()
@@ -382,7 +418,7 @@ async def create_evolution_request(payload: dict = Body(...)) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/evolution/radar/run")
+@protected_router.post("/evolution/radar/run")
 async def trigger_github_radar(force: bool = True) -> dict:
     """Manually trigger the GitHub Agent Architecture Radar gap diagnosis."""
     try:
@@ -402,7 +438,7 @@ async def trigger_github_radar(force: bool = True) -> dict:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/evolution/aips/{aip_id}/rollback")
+@protected_router.post("/evolution/aips/{aip_id}/rollback")
 async def rollback_evolution_capability(aip_id: str) -> dict:
     """Rollback a deployed capability Skill or Custom Tool to its previous backup."""
     try:
@@ -417,5 +453,8 @@ async def rollback_evolution_capability(aip_id: str) -> dict:
     except Exception as e:
         logger.error(f"Error rolling back AIP {aip_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+router.include_router(protected_router)
 
 

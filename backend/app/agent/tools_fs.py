@@ -16,27 +16,77 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 # Security: restrict file operations to project root and allowed workspace paths
-PROJECT_ROOT = Path(os.getcwd()).resolve()
+PROJECT_ROOT = Path(os.path.realpath(os.getcwd())).resolve()
+
+_ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+_SENSITIVE_NAMES = frozenset({
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "credentials.json",
+    "secrets.json",
+})
+
+
+def _is_sensitive_path(path: Path) -> bool:
+    """Return True if the path targets a sensitive credential or secret file."""
+    name = path.name.lower()
+    if name == ".env" or name.startswith(".env."):
+        return name not in _ALLOWED_ENV_TEMPLATES
+    if any(name.endswith(ext) for ext in _SENSITIVE_SUFFIXES):
+        return True
+    if name in _SENSITIVE_NAMES:
+        return True
+    if name.startswith("private_key"):
+        return True
+    return False
+
 
 def _get_allowed_roots() -> list[Path]:
-    roots = [PROJECT_ROOT]
+    roots = [Path(os.path.realpath(str(PROJECT_ROOT))).resolve()]
     extra = os.getenv("ALLOWED_FS_PATHS", "")
     if extra:
         for p in extra.split(os.pathsep):
             if p.strip():
-                roots.append(Path(p.strip()).expanduser().resolve())
+                expanded = os.path.expanduser(p.strip())
+                roots.append(Path(os.path.realpath(expanded)).resolve())
     return roots
 
+
 def _resolve_path(path: str) -> Path:
-    """Resolve path and strictly enforce directory boundary restrictions."""
-    resolved = Path(path).expanduser().resolve()
+    """Resolve path via realpath and strictly enforce directory & sensitive-file restrictions."""
+    path_str = str(path)
+    if "\x00" in path_str:
+        logger.error("Security Alert: Null byte in path blocked.")
+        raise PermissionError("Access denied: invalid path containing null byte.")
+
+    expanded = os.path.expanduser(path_str)
+    resolved = Path(os.path.realpath(expanded)).resolve()
     allowed_roots = _get_allowed_roots()
-    
-    is_safe = any(str(resolved).startswith(str(root)) for root in allowed_roots)
+
+    is_safe = any(resolved.is_relative_to(root) for root in allowed_roots)
     if not is_safe:
         logger.error(f"Security Alert: Path access blocked outside project root: {resolved}")
         raise PermissionError(f"Access denied: path '{path}' is outside allowed directories.")
+
+    if _is_sensitive_path(resolved) or _is_sensitive_path(Path(expanded)):
+        logger.error(f"Security Alert: Sensitive file access blocked: {resolved}")
+        raise PermissionError("Access denied: sensitive file blocked")
+
     return resolved
+
+
+def _check_dir_for_sensitive_files(dir_path: Path) -> None:
+    """Block copying or moving a directory that contains sensitive credential files."""
+    if not dir_path.is_dir():
+        return
+    for child in dir_path.rglob("*"):
+        real_child = Path(os.path.realpath(str(child))).resolve()
+        if _is_sensitive_path(child) or _is_sensitive_path(real_child):
+            logger.error(f"Security Alert: Sensitive file in directory blocked: {child}")
+            raise PermissionError("Access denied: sensitive file blocked")
 
 
 @tool
@@ -152,6 +202,7 @@ async def copy_files(source: str, destination: str) -> str:
             return f"Error: Source not found: {source}"
 
         if src_path.is_dir():
+            _check_dir_for_sensitive_files(src_path)
             shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
         else:
             # Ensure parent dir exists
@@ -179,6 +230,9 @@ async def move_files(source: str, destination: str) -> str:
 
         if not src_path.exists():
             return f"Error: Source not found: {source}"
+
+        if src_path.is_dir():
+            _check_dir_for_sensitive_files(src_path)
 
         # Ensure parent dir exists
         dst_path.parent.mkdir(parents=True, exist_ok=True)

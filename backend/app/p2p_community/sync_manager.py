@@ -15,6 +15,8 @@ from typing import Any
 
 from app.p2p_community.message_protocol import SignedMessage
 
+from .security_guard import canonical_json
+
 UTC = timezone.utc
 logger = logging.getLogger(__name__)
 
@@ -29,7 +31,7 @@ ANTI_ENTROPY_DOMAINS: tuple[str, ...] = (
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return canonical_json(value, default_str=True)
 
 
 def compute_domain_digest(items: list[dict[str, Any]] | dict[str, Any]) -> str:

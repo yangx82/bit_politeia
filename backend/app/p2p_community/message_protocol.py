@@ -51,6 +51,17 @@ class MessageType(Enum):
     TX_SETTLEMENT = "tx_settlement"  # 核心节点交易结算确认 (Core Node Transaction Settlement Proof)
     REPUTATION_EVAL = "reputation_eval"  # 多维签名声誉评价 (Signed Multi-Dimensional Reputation Evaluation)
 
+    # Milestone M5: Cross-Level Democratic Centralism Organization Engine
+    HIERARCHY_EVENT = "hierarchy_event"  # 跨层组织事件 (Hierarchy Split/Merge/CoreApproval/Transfer)
+
+    # Milestone M6: Tree Blockchain Finality, Rejection Remediation, Cross-Group Backup
+    GLOBAL_BLOCK = "global_block"  # 顶层小组发布的全局社区区块 (Global Community Block)
+    SUMMARY_REJECTION = "summary_rejection"  # 上级核心节点驳回下级摘要区块指令 (Summary Rejection Directive)
+    ARCHIVE_BACKUP = "archive_backup"  # 跨组随机归档备份请求 (Cross-Group Archive Backup Request)
+
+    # Milestone M8: Decentralized Peer Exchange
+    PEER_EXCHANGE = "peer_exchange"  # 去中心化节点发现与地址交换 (Decentralized Peer Exchange)
+
 
 @dataclass
 class SignedMessage:

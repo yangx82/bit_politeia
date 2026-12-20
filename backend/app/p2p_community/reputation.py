@@ -24,6 +24,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from .security_guard import canonical_json, is_valid_pem
+
 UTC = timezone.utc
 
 logger = logging.getLogger(__name__)
@@ -92,8 +94,118 @@ def _validate_scores(scores: Any) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _is_pem_public_key(key: Any) -> bool:
-    return isinstance(key, str) and key.strip().startswith("-----BEGIN")
+_is_pem_public_key = is_valid_pem
+
+
+def compute_lyapunov_bounded_mean(
+    values: list[float],
+    baseline: float = 50.0,
+    max_step: float = 15.0,
+    damping: float = 0.5,
+) -> float:
+    """
+    Deterministic Lyapunov-bounded aggregation in chronological input order.
+
+    Starts from `baseline` (clamped to `[0.0, 100.0]`) and iteratively applies
+    a damped, step-clamped update toward each finite value in `values`
+    (clamped to `[0.0, 100.0]`):
+        state <- clamp(state + damping * clamp(v - state, -max_step, max_step), 0, 100)
+
+    Because each step contracts toward `v` within `[-damping * max_step, +damping * max_step]`,
+    single-round collusion spikes or smear attacks cannot cause unbounded jumps.
+    Strictly decoupled from Stater balance / token holdings. Returns `0.0` if no
+    valid finite values are provided.
+    """
+    if not values:
+        return 0.0
+
+    clean = [
+        max(0.0, min(100.0, float(v)))
+        for v in values
+        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+    ]
+    if not clean:
+        return 0.0
+
+    state = (
+        max(0.0, min(100.0, float(baseline)))
+        if not isinstance(baseline, bool) and isinstance(baseline, (int, float)) and math.isfinite(baseline)
+        else 50.0
+    )
+    step_limit = (
+        max(0.0, float(max_step))
+        if not isinstance(max_step, bool) and isinstance(max_step, (int, float)) and math.isfinite(max_step)
+        else 15.0
+    )
+    damp = (
+        max(0.0, min(1.0, float(damping)))
+        if not isinstance(damping, bool) and isinstance(damping, (int, float)) and math.isfinite(damping)
+        else 0.5
+    )
+
+    for v in clean:
+        delta = max(-step_limit, min(step_limit, v - state))
+        state = max(0.0, min(100.0, state + damp * delta))
+    return state
+
+
+def compute_spectral_entropy_monitor(scores_by_rater: dict[str, float]) -> dict[str, Any]:
+    """
+    Pure read-only Shannon entropy monitor over per-rater score distribution.
+
+    Normalizes Shannon entropy by `log(n)` into `[0.0, 1.0]` (`0.0` for 0/1 raters
+    or maximally skewed / zero-mass inputs; `1.0` for uniform positive scores).
+    Per Bit Politeia v1.4 §4.1.1, this metric is strictly monitor-only and NEVER
+    triggers automatic quarantine.
+    """
+    if not isinstance(scores_by_rater, dict) or not scores_by_rater:
+        return {
+            "normalized_entropy": 0.0,
+            "rater_count": 0,
+            "spread": 0.0,
+            "status": "monitor_only",
+            "auto_quarantine": False,
+        }
+
+    clean = [
+        max(0.0, min(100.0, float(v)))
+        for v in scores_by_rater.values()
+        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+    ]
+    n = len(clean)
+    if n == 0:
+        return {
+            "normalized_entropy": 0.0,
+            "rater_count": 0,
+            "spread": 0.0,
+            "status": "monitor_only",
+            "auto_quarantine": False,
+        }
+
+    spread = max(clean) - min(clean)
+    if n == 1:
+        return {
+            "normalized_entropy": 0.0,
+            "rater_count": 1,
+            "spread": 0.0,
+            "status": "monitor_only",
+            "auto_quarantine": False,
+        }
+
+    total = sum(clean)
+    if total <= 0.0:
+        normalized_entropy = 0.0
+    else:
+        entropy = -sum((v / total) * math.log(v / total) for v in clean if v > 0.0)
+        normalized_entropy = max(0.0, min(1.0, entropy / math.log(n)))
+
+    return {
+        "normalized_entropy": normalized_entropy,
+        "rater_count": n,
+        "spread": spread,
+        "status": "monitor_only",
+        "auto_quarantine": False,
+    }
 
 
 @dataclass
@@ -120,7 +232,7 @@ class Evaluation:
             "timestamp": _normalize_utc(self.timestamp).isoformat(),
             "rater_public_key": self.rater_public_key,
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return canonical_json(payload)
 
     def sign(self, crypto_service: Any, rater_public_key: str = "") -> str:
         """Sign this evaluation using `crypto_service` and store `signature`."""
@@ -401,6 +513,7 @@ class ReputationManager:
         group_id: str | None = None,
         latest_per_rater: bool = True,
         weighted: bool = False,
+        use_lyapunov_bounded: bool = False,
     ) -> dict[str, float]:
         target_evals = self._select_evaluations_unlocked(
             target_id=target_id,
@@ -409,6 +522,28 @@ class ReputationManager:
         )
         if not target_evals:
             return {}
+
+        if use_lyapunov_bounded:
+            # Deterministic chronological ordering per dimension; decoupled from Stater balance
+            ordered_evals = sorted(
+                target_evals,
+                key=lambda e: (_normalize_utc(e.timestamp), e.evaluation_id),
+            )
+            by_dim: dict[str, list[float]] = {}
+            for e in ordered_evals:
+                for dim, score in e.scores.items():
+                    if (
+                        isinstance(score, bool)
+                        or not isinstance(score, (int, float))
+                        or not math.isfinite(score)
+                    ):
+                        continue
+                    by_dim.setdefault(dim, []).append(float(score))
+            return {
+                dim: max(0.0, min(100.0, compute_lyapunov_bounded_mean(vals)))
+                for dim, vals in by_dim.items()
+                if vals
+            }
 
         totals: dict[str, float] = {}
         weight_sums: dict[str, float] = {}
@@ -442,12 +577,14 @@ class ReputationManager:
         latest_per_rater: bool = True,
         weighted: bool = False,
         dimension_weights: dict[str, float] | None = None,
+        use_lyapunov_bounded: bool = False,
     ) -> float:
         averages = self._get_reputation_unlocked(
             target_id=target_id,
             group_id=group_id,
             latest_per_rater=latest_per_rater,
             weighted=weighted,
+            use_lyapunov_bounded=use_lyapunov_bounded,
         )
         if not averages:
             return 0.0
@@ -471,6 +608,7 @@ class ReputationManager:
         group_id: str | None = None,
         latest_per_rater: bool = True,
         weighted: bool = False,
+        use_lyapunov_bounded: bool = False,
     ) -> dict[str, float]:
         """
         Calculate per-dimension reputation scores for a target node.
@@ -479,6 +617,8 @@ class ReputationManager:
         evaluation per `(rater_id, target_id, group_id)` to prevent spam flooding.
         When `weighted=True`, applies a bounded peer-reputation factor in `[1.0, 1.5]`
         that is strictly independent of Stater balance.
+        When `use_lyapunov_bounded=True`, aggregates each dimension chronologically
+        via `compute_lyapunov_bounded_mean(...)` to bound single-round spikes/smears.
         """
         with self._lock:
             return self._get_reputation_unlocked(
@@ -486,6 +626,7 @@ class ReputationManager:
                 group_id=group_id,
                 latest_per_rater=latest_per_rater,
                 weighted=weighted,
+                use_lyapunov_bounded=use_lyapunov_bounded,
             )
 
     def get_overall_score(
@@ -495,6 +636,7 @@ class ReputationManager:
         latest_per_rater: bool = True,
         weighted: bool = False,
         dimension_weights: dict[str, float] | None = None,
+        use_lyapunov_bounded: bool = False,
     ) -> float:
         """
         Calculate a single overall reputation score (0-100), optionally weighted
@@ -507,6 +649,7 @@ class ReputationManager:
                 latest_per_rater=latest_per_rater,
                 weighted=weighted,
                 dimension_weights=dimension_weights,
+                use_lyapunov_bounded=use_lyapunov_bounded,
             )
 
     def get_group_rankings(
@@ -515,6 +658,7 @@ class ReputationManager:
         group_id: str | None = None,
         latest_per_rater: bool = True,
         weighted: bool = False,
+        use_lyapunov_bounded: bool = False,
     ) -> list[tuple[str, float]]:
         """
         Rank a list of nodes by overall reputation score descending.
@@ -529,6 +673,7 @@ class ReputationManager:
                         group_id=group_id,
                         latest_per_rater=latest_per_rater,
                         weighted=weighted,
+                        use_lyapunov_bounded=use_lyapunov_bounded,
                     ),
                 )
                 for nid in node_ids

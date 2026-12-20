@@ -897,6 +897,10 @@ class GovernanceManager:
         self.member_joined_at: dict[str, dict[str, float]] = {}  # group_id -> {node_id: epoch_sec}
         self.core_node_terms: dict[str, dict[str, dict[str, Any]]] = {}  # group_id -> {node_id: {elected_at, term_months, expires_at}}
         self.sanctions: dict[str, SanctionRecord] = {}  # sanction_id -> SanctionRecord
+        # M5 cross-level democratic centralism state
+        self.hierarchy_manager: Any = None
+        self.pending_parent_approvals: dict[str, dict[str, Any]] = {}  # request_id/election_id -> approval metadata
+        self.proposal_parent_confirmations: dict[str, dict[str, Any]] = {}  # proposal_id -> confirmation metadata
         self.load_state()
 
     def save_state(self):
@@ -914,6 +918,12 @@ class GovernanceManager:
                     for gid, terms in self.core_node_terms.items()
                 },
                 "sanctions": {sid: rec.to_dict() for sid, rec in self.sanctions.items()},
+                "pending_parent_approvals": {
+                    str(k): dict(v) for k, v in self.pending_parent_approvals.items()
+                },
+                "proposal_parent_confirmations": {
+                    str(k): dict(v) for k, v in self.proposal_parent_confirmations.items()
+                },
             }
             try:
                 self.storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -976,9 +986,23 @@ class GovernanceManager:
                             rec = SanctionRecord.from_dict(sdata)
                             self.sanctions[str(sid)] = rec
 
+                raw_pending = data.get("pending_parent_approvals", {})
+                if isinstance(raw_pending, dict):
+                    for key, meta in raw_pending.items():
+                        if isinstance(meta, dict):
+                            self.pending_parent_approvals[str(key)] = dict(meta)
+
+                raw_confirmations = data.get("proposal_parent_confirmations", {})
+                if isinstance(raw_confirmations, dict):
+                    for pid, meta in raw_confirmations.items():
+                        if isinstance(meta, dict):
+                            self.proposal_parent_confirmations[str(pid)] = dict(meta)
+
                 logger.info(
                     f"Loaded {len(self.proposals)} proposals, {len(self.active_elections)} elections, "
-                    f"{len(self.active_debates)} debate sessions, and {len(self.sanctions)} sanctions."
+                    f"{len(self.active_debates)} debate sessions, {len(self.sanctions)} sanctions, "
+                    f"{len(self.pending_parent_approvals)} pending parent approvals, and "
+                    f"{len(self.proposal_parent_confirmations)} proposal parent confirmations."
                 )
             except Exception as e:
                 logger.error(f"Failed to load governance state: {e}")
@@ -2031,6 +2055,217 @@ class GovernanceManager:
         self.save_state()
         return proposal, election
 
+    def set_hierarchy_manager(self, hierarchy_manager: Any) -> None:
+        """Attach an optional HierarchyManager for cross-level approvals (Bit Politeia v1.1 §4)."""
+        with self._lock:
+            self.hierarchy_manager = hierarchy_manager
+
+    def _resolve_group_parent_and_cores(self, group_id: str) -> tuple[str | None, list[str]]:
+        """Best-effort lookup of a group's parent_id and current core_node_ids via hierarchy_manager."""
+        hm = self.hierarchy_manager
+        if hm is None:
+            return None, []
+        groups_map = None
+        if hasattr(hm, "groups") and isinstance(hm.groups, dict):
+            groups_map = hm.groups
+        elif hasattr(hm, "network_manager") and hm.network_manager is not None:
+            nm_groups = getattr(hm.network_manager, "groups", None)
+            if isinstance(nm_groups, dict):
+                groups_map = nm_groups
+        if not groups_map or group_id not in groups_map:
+            return None, []
+        grp = groups_map[group_id]
+        parent_id = getattr(grp, "parent_id", None)
+        cores = list(getattr(grp, "core_node_ids", []) or [])
+        return (str(parent_id) if parent_id else None), cores
+
+    def finalize_core_election_with_parent_approval(
+        self,
+        election_id: str,
+        group_id: str,
+        elected_core_ids: list[str],
+        outgoing_core_ids: list[str] | None = None,
+        parent_group_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Finalize a core-node election with optional parent-group approval (v1.1 §4).
+
+        - If ``self.hierarchy_manager`` is attached: delegates to
+          ``submit_core_election_for_approval(...)`` and records the entry in
+          ``self.pending_parent_approvals`` when status is ``"pending_parent_approval"``.
+        - If ``self.hierarchy_manager`` is ``None`` and ``parent_group_id`` is provided:
+          records a local ``"pending_parent_approval"`` entry instead of self-promoting.
+        - Otherwise (root / legacy): returns ``{"status": "approved", "elected_core_ids": [...]}``.
+        """
+        eid = str(election_id)
+        gid = str(group_id)
+        elected = [str(x) for x in (elected_core_ids or []) if x]
+        outgoing = [str(x) for x in (outgoing_core_ids or []) if x]
+        outgoing_arg = outgoing if outgoing_core_ids is not None else None
+        now_iso = datetime.now(UTC).isoformat()
+
+        hm = self.hierarchy_manager
+        if hm is not None:
+            ok, req, msg = hm.submit_core_election_for_approval(
+                child_group_id=gid,
+                elected_core_ids=elected,
+                outgoing_core_ids=outgoing_arg,
+            )
+            if not ok:
+                return {
+                    "status": "error",
+                    "election_id": eid,
+                    "group_id": gid,
+                    "elected_core_ids": list(elected),
+                    "outgoing_core_ids": list(outgoing),
+                    "error": str(msg),
+                }
+
+            if isinstance(req, dict):
+                req_status = req.get("status")
+                req_id = req.get("request_id") or eid
+                req_parent_id = req.get("parent_group_id") or parent_group_id
+                req_dict = dict(req)
+            elif req is not None:
+                req_status = getattr(req, "status", None)
+                req_id = getattr(req, "request_id", None) or eid
+                req_parent_id = getattr(req, "parent_group_id", None) or parent_group_id
+                req_dict = req.to_dict() if hasattr(req, "to_dict") else {}
+            else:
+                req_status = "approved"
+                req_id = eid
+                req_parent_id = parent_group_id
+                req_dict = {}
+
+            result: dict[str, Any] = {
+                "status": str(req_status or "approved"),
+                "request_id": str(req_id),
+                "election_id": eid,
+                "group_id": gid,
+                "parent_group_id": str(req_parent_id) if req_parent_id is not None else None,
+                "elected_core_ids": list(elected),
+                "outgoing_core_ids": list(outgoing),
+                "message": str(msg),
+                "request": req_dict,
+            }
+            if result["status"] == "pending_parent_approval":
+                entry = {
+                    "request_id": str(req_id),
+                    "election_id": eid,
+                    "group_id": gid,
+                    "parent_group_id": result["parent_group_id"],
+                    "elected_core_ids": list(elected),
+                    "outgoing_core_ids": list(outgoing),
+                    "status": "pending_parent_approval",
+                    "message": str(msg),
+                    "timestamp": now_iso,
+                }
+                with self._lock:
+                    self.pending_parent_approvals[str(req_id)] = entry
+                self.save_state()
+            return result
+
+        if parent_group_id:
+            entry = {
+                "request_id": eid,
+                "election_id": eid,
+                "group_id": gid,
+                "parent_group_id": str(parent_group_id),
+                "elected_core_ids": list(elected),
+                "outgoing_core_ids": list(outgoing),
+                "status": "pending_parent_approval",
+                "message": "Awaiting parent group approval (local queue; hierarchy_manager not attached).",
+                "timestamp": now_iso,
+            }
+            with self._lock:
+                self.pending_parent_approvals[eid] = entry
+            self.save_state()
+            return dict(entry)
+
+        return {
+            "status": "approved",
+            "elected_core_ids": list(elected),
+        }
+
+    def submit_proposal_for_parent_confirmation(
+        self,
+        proposal_id: str,
+        parent_group_id: str,
+        requester_id: str = "",
+    ) -> tuple[bool, str]:
+        """Submit a proposal for parent-group confirmation (Bit Politeia v1.1 §5)."""
+        pid = str(proposal_id or "").strip()
+        pgid = str(parent_group_id or "").strip()
+        if not pid or not pgid:
+            return False, "proposal_id and parent_group_id are required."
+
+        with self._lock:
+            if pid not in self.proposals:
+                return False, f"Proposal '{pid}' not found."
+            self.proposal_parent_confirmations[pid] = {
+                "proposal_id": pid,
+                "parent_group_id": pgid,
+                "status": "pending_parent_confirmation",
+                "requester_id": str(requester_id or ""),
+                "confirmed_by": "",
+                "reason": "",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        self.save_state()
+        logger.info(
+            f"[Governance] Proposal {pid[:8]} submitted for parent confirmation to group {pgid}"
+        )
+        return True, "pending_parent_confirmation"
+
+    def record_parent_confirmation(
+        self,
+        proposal_id: str,
+        confirmer_id: str,
+        approved: bool,
+        reason: str = "",
+        expected_parent_core_ids: set[str] | list[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Record a parent-group confirmation decision for a proposal (v1.1 §5, fail-closed).
+
+        Rejects when ``proposal_id`` is missing/unknown, or when
+        ``expected_parent_core_ids`` is supplied and ``confirmer_id`` is not in it.
+        """
+        pid = str(proposal_id or "").strip()
+        cid = str(confirmer_id or "").strip()
+        if not pid or not cid:
+            return False, "proposal_id and confirmer_id are required."
+
+        if expected_parent_core_ids is not None:
+            allowed_confirmers = {str(x) for x in expected_parent_core_ids if x}
+            if cid not in allowed_confirmers:
+                logger.warning(
+                    f"[Governance] Unauthorized parent confirmation attempt by {cid[:8]} for proposal {pid[:8]}"
+                )
+                return (
+                    False,
+                    f"Unauthorized: confirmer '{cid}' is not an active core node of the parent group.",
+                )
+
+        status = "approved" if bool(approved) else "rejected"
+        with self._lock:
+            if pid not in self.proposals and pid not in self.proposal_parent_confirmations:
+                return False, f"Proposal '{pid}' not found."
+            existing = self.proposal_parent_confirmations.get(pid, {})
+            self.proposal_parent_confirmations[pid] = {
+                "proposal_id": pid,
+                "parent_group_id": str(existing.get("parent_group_id", "")),
+                "status": status,
+                "requester_id": str(existing.get("requester_id", "")),
+                "confirmed_by": cid,
+                "reason": str(reason or ""),
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        self.save_state()
+        logger.info(
+            f"[Governance] Recorded parent confirmation for proposal {pid[:8]}: "
+            f"status={status}, by={cid[:8]}"
+        )
+        return True, status
+
     def finalize_expired_elections(self) -> list[str]:
         """Move elections from active to finished if they have passed their end_time.
         
@@ -2038,6 +2273,7 @@ class GovernanceManager:
         - If enough evaluations collected → payout_status = "pending" (rewards will be distributed)
         - If not enough evaluations → payout_status = "insufficient_evaluations" (no rewards)
         """
+        core_approvals_to_submit: list[tuple[str, str, list[str], list[str], str]] = []
         with self._lock:
             now = datetime.now(UTC)
             expired_ids = []
@@ -2113,8 +2349,41 @@ class GovernanceManager:
                             except Exception as ex:
                                 logger.warning(f"Failed to record evolution rejection strike: {ex}")
 
+                elif election.election_type == ElectionType.CORE_NODE and self.hierarchy_manager is not None:
+                    try:
+                        parent_id, current_cores = self._resolve_group_parent_and_cores(election.group_id)
+                        if parent_id:
+                            tally_res = election.tally()
+                            winners = list(tally_res.get("winners", []) or [])
+                            if tally_res.get("valid", True) and winners:
+                                core_approvals_to_submit.append(
+                                    (eid, election.group_id, winners, current_cores, parent_id)
+                                )
+                    except Exception as ex:
+                        logger.warning(
+                            f"Governance: Error preparing core election {eid[:8]} parent approval: {ex}"
+                        )
+
                 self.finished_elections[eid] = election
                 logger.info(f"Governance: Finalized election {eid} (status={election.status})")
+
+        for ceid, cgid, winners, outgoing, pid in core_approvals_to_submit:
+            try:
+                res = self.finalize_core_election_with_parent_approval(
+                    election_id=ceid,
+                    group_id=cgid,
+                    elected_core_ids=winners,
+                    outgoing_core_ids=outgoing,
+                    parent_group_id=pid,
+                )
+                logger.info(
+                    f"Governance: Core election {ceid[:8]} for {cgid} submitted for parent "
+                    f"approval ({pid}): status={res.get('status')}"
+                )
+            except Exception as ex:
+                logger.warning(
+                    f"Governance: Failed to submit core election {ceid[:8]} for parent approval: {ex}"
+                )
 
         self.save_state()
         return expired_ids

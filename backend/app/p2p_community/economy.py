@@ -4,11 +4,14 @@ import logging
 import math
 import os
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from typing import Any
+
+from .security_guard import canonical_json, is_valid_pem
 
 UTC = timezone.utc
 
@@ -20,11 +23,10 @@ def _now_iso_utc() -> str:
 
 
 def _canonical_json(data: dict[str, Any]) -> str:
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return canonical_json(data, ensure_ascii=False)
 
 
-def _is_pem_public_key(key: Any) -> bool:
-    return isinstance(key, str) and key.strip().startswith("-----BEGIN")
+_is_pem_public_key = is_valid_pem
 
 
 def _normalize_public_key(key: str | None) -> str:
@@ -311,6 +313,119 @@ class SettlementProof:
 
 
 @dataclass
+class RewardVestingLock:
+    """Time-locked research reward entry preventing immediate spending (v1.1 §7 & §10)."""
+
+    lock_id: str
+    transaction_id: str
+    payee_id: str
+    amount: float
+    unlock_at: float
+    created_at: float
+    status: str = "locked"  # "locked" | "released" | "clawed_back"
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RewardVestingLock":
+        if not isinstance(data, dict):
+            raise ValueError("RewardVestingLock data must be a dict")
+        known_fields = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in known_fields}
+        for num_field in ("amount", "unlock_at", "created_at"):
+            if num_field in filtered:
+                val = filtered[num_field]
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    filtered[num_field] = float(val)
+        status = filtered.get("status", "locked")
+        if status not in {"locked", "released", "clawed_back"}:
+            raise ValueError(f"Invalid vesting lock status: {status!r}")
+        return cls(**filtered)
+
+
+@dataclass
+class ClawbackDirective:
+    """Signed Core-Node directive clawing back a locked reward for misconduct (v1.1 §7 & §10)."""
+
+    directive_id: str
+    lock_id: str
+    payee_id: str
+    group_id: str
+    reason: str
+    issuer_id: str
+    issuer_public_key: str
+    timestamp: str = field(default_factory=_now_iso_utc)
+    signature: str = ""
+
+    def get_signable_content(self) -> str:
+        """Canonical JSON payload signed by the issuing Core Node (excludes signature)."""
+        payload = {
+            "directive_id": self.directive_id,
+            "lock_id": self.lock_id,
+            "payee_id": self.payee_id,
+            "group_id": self.group_id,
+            "reason": self.reason,
+            "issuer_id": self.issuer_id,
+            "issuer_public_key": self.issuer_public_key,
+            "timestamp": self.timestamp,
+        }
+        return _canonical_json(payload)
+
+    def sign(self, crypto_service: Any) -> str:
+        """Sign this clawback directive using the issuing Core Node's crypto_service."""
+        self.signature = _sign_content(crypto_service, self.get_signable_content())
+        return self.signature
+
+    def verify(
+        self,
+        crypto_service: Any,
+        expected_core_node_ids: Iterable[str] | None = None,
+        expected_public_key: str | None = None,
+    ) -> tuple[bool, str]:
+        """Fail-closed verification of clawback core-node auth, PEM key, and signature."""
+        for attr in ("directive_id", "lock_id", "payee_id", "group_id", "issuer_id", "timestamp"):
+            val = getattr(self, attr)
+            if not val or not isinstance(val, str):
+                return False, f"missing_{attr}"
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            return False, "missing_reason"
+
+        expected_core_set = _normalize_expected_core_ids(expected_core_node_ids)
+        if expected_core_set is not None and self.issuer_id not in expected_core_set:
+            return False, "unauthorized_core_node"
+
+        if not _is_pem_public_key(self.issuer_public_key):
+            return False, "invalid_issuer_public_key"
+
+        if expected_public_key is not None:
+            if not _is_pem_public_key(expected_public_key) or (
+                _normalize_public_key(self.issuer_public_key)
+                != _normalize_public_key(expected_public_key)
+            ):
+                return False, "issuer_public_key_mismatch"
+
+        return _verify_sig(
+            crypto_service,
+            self.get_signable_content(),
+            self.signature,
+            self.issuer_public_key,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ClawbackDirective":
+        if not isinstance(data, dict):
+            raise ValueError("ClawbackDirective data must be a dict")
+        known_fields = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in known_fields}
+        return cls(**filtered)
+
+
+@dataclass
 class Transaction:
     transaction_id: str
     payer_id: str
@@ -437,6 +552,7 @@ class Ledger:
         self._lock = threading.RLock()
         self.balances: dict[str, float] = {}
         self.transactions: list[Transaction] = []
+        self.vesting_locks: dict[str, RewardVestingLock] = {}
         self.storage_path = storage_path
         self.crypto_service = crypto_service
         self.require_signatures = require_signatures
@@ -508,6 +624,25 @@ class Ledger:
     def get_balance(self, node_id: str) -> float:
         with self._lock:
             return self.balances.get(node_id, 0.0)
+
+    def get_available_balance(self, node_id: str) -> float:
+        return self.get_balance(node_id)
+
+    def get_locked_balance(self, node_id: str) -> float:
+        with self._lock:
+            return sum(
+                lock.amount
+                for lock in self.vesting_locks.values()
+                if lock.payee_id == node_id and lock.status == "locked"
+            )
+
+    def get_total_balance(self, node_id: str) -> float:
+        with self._lock:
+            return self.balances.get(node_id, 0.0) + sum(
+                lock.amount
+                for lock in self.vesting_locks.values()
+                if lock.payee_id == node_id and lock.status == "locked"
+            )
 
     def has_transaction_id(self, transaction_id: str) -> bool:
         with self._lock:
@@ -914,6 +1049,143 @@ class Ledger:
             self._emit_event("transaction.completed", event_data)
         return True, "ok"
 
+    def mint_locked_reward(
+        self,
+        tx_data: dict[str, Any] | Transaction,
+        lock_duration_seconds: float,
+        crypto_service: Any,
+        expected_core_node_ids: Iterable[str] | None = None,
+        now: float | None = None,
+        lock_id: str | None = None,
+    ) -> tuple[bool, RewardVestingLock | None, str]:
+        """Mint a consensus-backed reward into a vesting lock without crediting available balance."""
+        if not _is_valid_amount(lock_duration_seconds):
+            return False, None, "invalid_lock_duration"
+        if now is not None and (
+            isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now)
+        ):
+            return False, None, "invalid_timestamp"
+        ts = float(time.time() if now is None else now)
+
+        try:
+            tx = tx_data if isinstance(tx_data, Transaction) else Transaction.from_dict(tx_data)
+        except Exception as exc:
+            logger.warning(f"[Economy] Malformed locked reward transaction: {exc}")
+            return False, None, "malformed_transaction"
+
+        if not _is_mint_tx(tx):
+            return False, None, "not_a_mint_transaction"
+
+        if lock_id is None:
+            resolved_lock_id = str(uuid.uuid4())
+        elif isinstance(lock_id, str) and lock_id.strip():
+            resolved_lock_id = lock_id.strip()
+        else:
+            return False, None, "invalid_lock_id"
+
+        with self._lock:
+            if resolved_lock_id in self.vesting_locks:
+                return False, None, "duplicate_lock_id"
+            ok, _, reason = self._verify_transaction_internal(
+                tx,
+                crypto_service=crypto_service,
+                expected_core_node_ids=expected_core_node_ids,
+                require_signature=True,
+                require_consensus_mint=True,
+            )
+            if not ok:
+                logger.warning(f"[Economy] Locked reward rejected ({tx.transaction_id}): {reason}")
+                return False, None, reason
+
+            tx_copy = Transaction.from_dict(tx.to_dict())
+            lock = RewardVestingLock(
+                lock_id=resolved_lock_id,
+                transaction_id=tx_copy.transaction_id,
+                payee_id=tx_copy.payee_id,
+                amount=float(tx_copy.amount),
+                unlock_at=ts + float(lock_duration_seconds),
+                created_at=ts,
+                status="locked",
+                reason="",
+            )
+            self.transactions.append(tx_copy)
+            self.vesting_locks[lock.lock_id] = lock
+            self.save_state()
+            return True, lock, "ok"
+
+    def release_matured_locks(self, now: float | None = None) -> list[RewardVestingLock]:
+        """Release all active vesting locks with unlock_at <= now into available balance."""
+        if now is not None and (
+            isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now)
+        ):
+            raise ValueError("now must be a finite number")
+        ts = float(time.time() if now is None else now)
+
+        released: list[RewardVestingLock] = []
+        with self._lock:
+            for lock in self.vesting_locks.values():
+                if lock.status == "locked" and lock.unlock_at <= ts:
+                    lock.status = "released"
+                    self.balances[lock.payee_id] = self.balances.get(lock.payee_id, 0.0) + float(
+                        lock.amount
+                    )
+                    released.append(lock)
+            if released:
+                self.save_state()
+        return released
+
+    def execute_clawback(
+        self,
+        directive_data: dict[str, Any] | ClawbackDirective,
+        crypto_service: Any,
+        expected_core_node_ids: Iterable[str] | None = None,
+        expected_public_key: str | None = None,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Execute a signed Core-Node clawback directive against an active locked reward."""
+        try:
+            directive = (
+                directive_data
+                if isinstance(directive_data, ClawbackDirective)
+                else ClawbackDirective.from_dict(directive_data)
+            )
+        except Exception as exc:
+            logger.warning(f"[Economy] Malformed clawback directive: {exc}")
+            return False, "malformed_clawback_directive"
+
+        core_ids = self._resolve_core_node_ids(directive.group_id, expected_core_node_ids)
+        resolved_pk = (
+            expected_public_key
+            if expected_public_key is not None
+            else self._resolve_public_key(directive.issuer_id)
+        )
+        ok, reason = directive.verify(
+            crypto_service,
+            expected_core_node_ids=core_ids,
+            expected_public_key=resolved_pk,
+        )
+        if not ok:
+            logger.warning(f"[Economy] ClawbackDirective verification failed: {reason}")
+            return False, reason
+
+        with self._lock:
+            lock = self.vesting_locks.get(directive.lock_id)
+            if lock is None:
+                return False, "lock_not_found"
+            if lock.payee_id != directive.payee_id:
+                return False, "payee_mismatch"
+            if lock.status == "released":
+                return False, "lock_already_released"
+            if lock.status == "clawed_back":
+                return False, "lock_already_clawed_back"
+            if lock.status != "locked":
+                return False, f"invalid_lock_status:{lock.status}"
+
+            lock.status = "clawed_back"
+            lock.reason = directive.reason
+            self.save_state()
+            return True, "ok"
+
     def save_state(self):
         if not self.storage_path:
             return
@@ -926,6 +1198,10 @@ class Ledger:
                 data = {
                     "balances": self.balances,
                     "transactions": [tx.to_dict() for tx in self.transactions],
+                    "vesting_locks": {
+                        lock_id: lock.to_dict()
+                        for lock_id, lock in self.vesting_locks.items()
+                    },
                 }
                 with open(self.storage_path, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, ensure_ascii=False)
@@ -948,8 +1224,22 @@ class Ledger:
                         except Exception as tx_exc:
                             logger.warning(f"Skipping corrupted ledger transaction: {tx_exc}")
                     self.transactions = loaded_txs
+                    loaded_locks: dict[str, RewardVestingLock] = {}
+                    raw_locks = data.get("vesting_locks", {})
+                    if isinstance(raw_locks, dict):
+                        for raw_id, raw_lock in raw_locks.items():
+                            try:
+                                lock = RewardVestingLock.from_dict(raw_lock)
+                                loaded_locks[lock.lock_id or raw_id] = lock
+                            except Exception as lock_exc:
+                                logger.warning(
+                                    f"Skipping corrupted vesting lock {raw_id}: {lock_exc}"
+                                )
+                    self.vesting_locks = loaded_locks
                     logger.info(
-                        f"Ledger loaded: {len(self.balances)} balances, {len(self.transactions)} transactions."
+                        f"Ledger loaded: {len(self.balances)} balances, "
+                        f"{len(self.transactions)} transactions, "
+                        f"{len(self.vesting_locks)} vesting locks."
                     )
             except Exception as e:
                 logger.error(f"Failed to load ledger: {e}")

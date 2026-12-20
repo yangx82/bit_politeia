@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -26,31 +27,24 @@ async def websocket_gateway(websocket: WebSocket, token: str = Query(None)):
 
         # 1. Authentication Logic
         # Priority:
-        # a) If GATEWAY_TOKEN is set in env, enforce it.
-        # b) Otherwise, allow if client is '127.0.0.1' or 'localhost'.
-        # c) Otherwise, check against agent_service.api_key (backward compatibility/fallback).
+        # a) If GATEWAY_TOKEN is set in env, strictly enforce it via constant-time compare.
+        # b) Otherwise, allow loopback clients ('127.0.0.1', 'localhost', '::1').
+        # c) Otherwise, check against agent_service.api_key via constant-time compare.
 
-        gateway_token = os.getenv("GATEWAY_TOKEN")
+        gateway_token = (os.getenv("GATEWAY_TOKEN") or "").strip()
         client_host = websocket.client.host if websocket.client else None
 
-        is_local = client_host in ["127.0.0.1", "localhost", "::1"]
+        is_local = client_host in ("127.0.0.1", "localhost", "::1")
 
         authenticated = False
 
         if gateway_token:
-            if token == gateway_token:
-                authenticated = True
-            elif is_local:
-                # If local but wrong token provided? In dev we usually allow it if it's localhost
-                # but if a token is STRICTLY set, we should probably favor security.
-                # However, many local tools don't pass the token.
-                # Let's allow local if it's localhost even if token is wrong, but log it.
-                logger.info(
-                    f"Gateway: Local connection from {client_host} allowed with MISMATCHED token because it is local."
-                )
+            if bool(token) and hmac.compare_digest(token, gateway_token):
                 authenticated = True
             else:
-                logger.warning("Gateway: Unauthorized attempt with invalid token.")
+                logger.warning(
+                    f"Gateway: Unauthorized attempt from {client_host} with invalid or missing token."
+                )
         elif is_local:
             # Allow local connections without token if no gateway token is strictly set
             authenticated = True
@@ -64,7 +58,12 @@ async def websocket_gateway(websocket: WebSocket, token: str = Query(None)):
             except Exception as e:
                 logger.warning(f"Gateway: Failed to access agent config: {e}")
 
-            if current_key and token == current_key:
+            if (
+                isinstance(current_key, str)
+                and current_key
+                and bool(token)
+                and hmac.compare_digest(token, current_key)
+            ):
                 authenticated = True
             else:
                 logger.warning(
@@ -96,7 +95,7 @@ async def websocket_gateway(websocket: WebSocket, token: str = Query(None)):
                 payload = json.loads(data)
 
                 # Basic validation
-                if "type" not in payload:
+                if not isinstance(payload, dict) or "type" not in payload:
                     logger.warning("Gateway: Received message without type")
                     continue
 
@@ -108,14 +107,14 @@ async def websocket_gateway(websocket: WebSocket, token: str = Query(None)):
                     # TODO: Register node capabilities
 
                 elif msg_type == MessageType.EVENT:
-                    # Convert to InboundMessage for the Agent
-                    # We assume the external node acts as a "channel"
+                    # Convert external WebSocket EVENT frames to InboundMessage under
+                    # untrusted P2P_PEER origin so capability_policy blocks privileged tools.
                     inbound = InboundMessage(
-                        channel="gateway",
-                        sender_id=payload.get("id", "anonymous_node"),
+                        channel="p2p",
+                        sender_id=str(payload.get("id") or "anonymous_node"),
                         session_id="global",  # Simplified for now
                         content=str(payload.get("payload", "")),
-                        metadata=payload,
+                        metadata={**payload, "is_p2p": True, "source_channel": "gateway_event"},
                     )
                     await message_bus.publish_inbound(inbound)
 

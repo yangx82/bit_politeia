@@ -165,6 +165,11 @@ class AgentService:
         self.governance_manager = None
         self.reputation_manager = None
         self.archive_manager = None
+        self.hierarchy_manager = None
+        self.rejection_registry = None
+        self.backup_manager = None
+        self.privacy_reconciler = None
+        self.witness_archive = None
         ledger_path = str(self.data_dir / "ledger.json")
         self.ledger = Ledger(storage_path=ledger_path)
         # Collaborator helpers (keep self.scheduler as AsyncIOScheduler for tools_cron.py & internal jobs)
@@ -539,6 +544,29 @@ class AgentService:
         self.governance_manager = GovernanceManager(node_id, storage_path=gov_path)
         self.reputation_manager = ReputationManager(node_id, storage_path=reputation_path)
         self.archive_manager = ArchiveManager(node_id)
+        try:
+            from ..p2p_community.archive_backup import (
+                CrossGroupBackupManager,
+                RejectionRegistry,
+            )
+            from ..p2p_community.hierarchy_manager import HierarchyManager
+            from ..p2p_community.privacy_settlement import CrossGroupReconciler
+            from ..p2p_community.witness_archive import WitnessArchiveManager
+
+            self.hierarchy_manager = HierarchyManager(
+                network_manager=getattr(p2p_service, "network_manager", None)
+            )
+            if hasattr(self.governance_manager, "set_hierarchy_manager"):
+                self.governance_manager.set_hierarchy_manager(self.hierarchy_manager)
+            self.rejection_registry = RejectionRegistry(archive_manager=self.archive_manager)
+            self.backup_manager = CrossGroupBackupManager()
+            self.privacy_reconciler = CrossGroupReconciler(
+                hierarchy_manager=self.hierarchy_manager,
+                governance_manager=self.governance_manager,
+            )
+            self.witness_archive = WitnessArchiveManager(required_witnesses=2)
+        except Exception as m58_exc:
+            logger.warning(f"Optional M5-M8 manager initialization skipped: {m58_exc}")
         self.reporter = ResidentReporter(self)
 
         # Load Knowledge Base

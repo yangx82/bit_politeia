@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import inspect
 import logging
+import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +15,12 @@ try:
 except ImportError:
     httpx = None
 
+from .blockchain import (
+    _can_sign_message,
+    _can_verify_signature,
+    _canonical_json,
+    _is_valid_pem,
+)
 from .bootstrap_client import NodeRegistration, bootstrap_client
 from .dag_resolver import dag_resolver
 from .message_protocol import MessageProtocol, MessageType, SignedMessage
@@ -28,6 +36,157 @@ from .sync_manager import (
 from .tunnel_client import TunnelClient
 
 logger = logging.getLogger(__name__)
+
+_MAX_PEX_ENTRIES = 50
+
+
+def _is_valid_peer_endpoint(endpoint: Any) -> bool:
+    """Return True if endpoint is a clean http/https URL with a non-empty host."""
+    if not isinstance(endpoint, str) or not endpoint:
+        return False
+    if any(ch.isspace() for ch in endpoint):
+        return False
+    try:
+        parsed = urlparse(endpoint)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if not parsed.hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
+
+
+@dataclass
+class SignedPeerAnnouncement:
+    """Self-signed peer endpoint announcement for decentralized PEX."""
+
+    node_id: str
+    endpoint: str
+    public_key: str
+    name: str = "Agent"
+    timestamp: float = field(default_factory=lambda: datetime.now(UTC).timestamp())
+    signature: str = ""
+
+    def get_signable_content(self) -> str:
+        """Return canonical JSON payload signed by the announcing node."""
+        return _canonical_json(
+            {
+                "endpoint": self.endpoint,
+                "name": self.name,
+                "node_id": self.node_id,
+                "public_key": self.public_key,
+                "timestamp": float(self.timestamp),
+            }
+        )
+
+    def sign(self, crypto_service: Any) -> str:
+        """Sign this announcement with the node's private key."""
+        if not _can_sign_message(crypto_service):
+            raise ValueError("crypto_service must provide sign_message")
+        if not self.public_key and callable(getattr(crypto_service, "get_public_key_string", None)):
+            self.public_key = crypto_service.get_public_key_string()
+        if not _is_valid_pem(self.public_key):
+            raise ValueError("public_key must be a valid PEM public key")
+        if not _is_valid_peer_endpoint(self.endpoint):
+            raise ValueError("endpoint must be a valid http/https URL")
+        self.timestamp = float(self.timestamp)
+        self.signature = crypto_service.sign_message(self.get_signable_content())
+        return self.signature
+
+    def verify(
+        self,
+        crypto_service: Any,
+        max_skew_seconds: float = 600.0,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Fail-closed verification of endpoint, identity binding, freshness, and signature."""
+        if (
+            not isinstance(self.node_id, str)
+            or not self.node_id.strip()
+            or any(ch.isspace() for ch in self.node_id)
+        ):
+            return False, "invalid_node_id"
+        if not isinstance(self.name, str):
+            return False, "invalid_name"
+        if not _is_valid_pem(self.public_key):
+            return False, "invalid_public_key"
+        if len(self.node_id) == 64 and all(c in "0123456789abcdefABCDEF" for c in self.node_id):
+            expected_node_id = hashlib.sha256(self.public_key.encode("utf-8")).hexdigest()
+            if self.node_id.lower() != expected_node_id:
+                return False, "node_id_public_key_mismatch"
+        if not _is_valid_peer_endpoint(self.endpoint):
+            return False, "invalid_endpoint"
+        if (
+            not isinstance(self.timestamp, (int, float))
+            or isinstance(self.timestamp, bool)
+            or not math.isfinite(self.timestamp)
+        ):
+            return False, "invalid_timestamp"
+        if (
+            not isinstance(max_skew_seconds, (int, float))
+            or isinstance(max_skew_seconds, bool)
+            or not math.isfinite(max_skew_seconds)
+            or max_skew_seconds < 0
+        ):
+            return False, "invalid_max_skew"
+        ref_now = datetime.now(UTC).timestamp() if now is None else now
+        if (
+            not isinstance(ref_now, (int, float))
+            or isinstance(ref_now, bool)
+            or not math.isfinite(ref_now)
+        ):
+            return False, "invalid_now"
+        if abs(float(ref_now) - float(self.timestamp)) > float(max_skew_seconds):
+            return False, "stale_or_future_timestamp"
+        if not isinstance(self.signature, str) or not self.signature.strip():
+            return False, "missing_signature"
+        if not _can_verify_signature(crypto_service):
+            return False, "missing_crypto_service"
+        try:
+            verified = crypto_service.verify_signature(
+                self.get_signable_content(),
+                self.signature,
+                self.public_key,
+            )
+        except Exception:
+            return False, "signature_verification_error"
+        if verified is not True:
+            return False, "invalid_signature"
+        return True, "ok"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "endpoint": self.endpoint,
+            "public_key": self.public_key,
+            "name": self.name,
+            "timestamp": float(self.timestamp),
+            "signature": self.signature,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SignedPeerAnnouncement":
+        if not isinstance(data, dict):
+            raise ValueError("announcement data must be a dict")
+        raw_ts = data.get("timestamp")
+        if (
+            isinstance(raw_ts, bool)
+            or not isinstance(raw_ts, (int, float))
+            or not math.isfinite(raw_ts)
+        ):
+            raise ValueError("announcement timestamp must be a finite number")
+        return cls(
+            node_id=data.get("node_id", ""),
+            endpoint=data.get("endpoint", ""),
+            public_key=data.get("public_key", ""),
+            name=data.get("name", "Agent"),
+            timestamp=float(raw_ts),
+            signature=data.get("signature", ""),
+        )
 
 
 class NetworkManager:
@@ -54,6 +213,133 @@ class NetworkManager:
         self._node_backoff: dict[str, dict[str, Any]] = {}
         # Idle adaptive sync backoff for steady-state groups with no new messages: group_id -> {idle_count, current_interval_sec, next_sync_time, last_active_at}
         self._group_sync_backoff: dict[str, dict[str, Any]] = {}
+        # Verified decentralized Peer Exchange (PEX) announcements: node_id -> SignedPeerAnnouncement
+        self._peer_announcements: dict[str, SignedPeerAnnouncement] = {}
+
+    def build_pex_payload(
+        self,
+        max_peers: int = 20,
+        announcements: list[SignedPeerAnnouncement] | None = None,
+    ) -> dict[str, Any]:
+        """Build a bounded PEER_EXCHANGE payload from explicit or cached signed announcements."""
+        if isinstance(max_peers, bool):
+            limit = 20
+        else:
+            limit = max(0, min(int(max_peers), _MAX_PEX_ENTRIES))
+        source = (
+            announcements
+            if announcements is not None
+            else sorted(
+                self._peer_announcements.values(),
+                key=lambda ann: ann.timestamp,
+                reverse=True,
+            )
+        )
+        serialized: list[dict[str, Any]] = []
+        for ann in source:
+            if len(serialized) >= limit:
+                break
+            if isinstance(ann, SignedPeerAnnouncement):
+                serialized.append(ann.to_dict())
+            elif isinstance(ann, dict):
+                serialized.append(dict(ann))
+        return {"announcements": serialized}
+
+    def record_peer_announcement(
+        self,
+        announcement: SignedPeerAnnouncement | dict[str, Any],
+        crypto_service: Any = None,
+        max_skew_seconds: float = 600.0,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Verify and record a self-signed peer announcement without requiring bootstrap."""
+        if isinstance(announcement, dict):
+            try:
+                ann = SignedPeerAnnouncement.from_dict(announcement)
+            except Exception:
+                return False, "malformed_announcement"
+        elif isinstance(announcement, SignedPeerAnnouncement):
+            ann = announcement
+        else:
+            return False, "invalid_announcement_type"
+
+        verifier = (
+            crypto_service
+            if crypto_service is not None
+            else getattr(self.message_protocol, "crypto_service", None)
+        )
+        ok, reason = ann.verify(verifier, max_skew_seconds=max_skew_seconds, now=now)
+        if not ok:
+            return False, reason
+
+        # Anti-route-poisoning: reject replacing an existing known node's different public key.
+        existing_node = self.nodes.get(ann.node_id) or self.get_node(ann.node_id)
+        if existing_node is not None and _is_valid_pem(existing_node.public_key):
+            if existing_node.public_key.strip() != ann.public_key.strip():
+                return False, "public_key_mismatch"
+
+        # Anti-rollback: ignore announcements older than the already-stored one.
+        existing_ann = self._peer_announcements.get(ann.node_id)
+        if existing_ann is not None and _is_valid_pem(existing_ann.public_key):
+            if existing_ann.public_key.strip() != ann.public_key.strip():
+                return False, "public_key_mismatch"
+        if existing_ann is not None and ann.timestamp <= existing_ann.timestamp:
+            if ann.timestamp < existing_ann.timestamp:
+                return False, "stale_announcement"
+            if ann.endpoint == existing_ann.endpoint and ann.name == existing_ann.name:
+                return True, "already_recorded"
+            return False, "stale_announcement"
+
+        if existing_node is None:
+            node = Node(
+                node_id=ann.node_id,
+                network_manager=self,
+                public_key=ann.public_key,
+                name=ann.name,
+            )
+            self.nodes[ann.node_id] = node
+        else:
+            node = existing_node
+            if not _is_valid_pem(node.public_key):
+                node.public_key = ann.public_key
+            if ann.name:
+                node.name = ann.name
+
+        node.endpoint = ann.endpoint
+        node.last_seen = datetime.fromtimestamp(float(ann.timestamp), tz=UTC)
+        self._peer_announcements[ann.node_id] = SignedPeerAnnouncement.from_dict(ann.to_dict())
+        return True, "ok"
+
+    def ingest_pex_payload(
+        self,
+        payload: dict[str, Any],
+        crypto_service: Any = None,
+        max_skew_seconds: float = 600.0,
+        now: float | None = None,
+    ) -> dict[str, int]:
+        """Ingest a bounded PEER_EXCHANGE payload, returning accepted and rejected counts."""
+        if not isinstance(payload, dict):
+            return {"accepted": 0, "rejected": 1}
+        raw_announcements = payload.get("announcements")
+        if not isinstance(raw_announcements, list):
+            return {"accepted": 0, "rejected": 1}
+
+        accepted = 0
+        rejected = 0
+        overflow = max(0, len(raw_announcements) - _MAX_PEX_ENTRIES)
+        for item in raw_announcements[:_MAX_PEX_ENTRIES]:
+            ok, _ = self.record_peer_announcement(
+                item,
+                crypto_service=crypto_service,
+                max_skew_seconds=max_skew_seconds,
+                now=now,
+            )
+            if ok:
+                accepted += 1
+            else:
+                rejected += 1
+        rejected += overflow
+        return {"accepted": accepted, "rejected": rejected}
 
     def is_node_in_backoff(self, node_id: str) -> tuple[bool, float]:
         """

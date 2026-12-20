@@ -1,13 +1,21 @@
+import base64
 import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+from .security_guard import canonical_json, is_valid_pem
 
 UTC = timezone.utc
 
@@ -35,7 +43,7 @@ def _dedupe_urls(urls: list[str]) -> list[str]:
 
 
 def _canonical_json(data: Any) -> str:
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+    return canonical_json(data, default_str=True)
 
 
 def _compute_topology_checksum(topology: dict[str, Any]) -> str:
@@ -52,8 +60,165 @@ def _cache_signable_payload(saved_at: str, topology: dict[str, Any], checksum: s
     )
 
 
-def _is_pem_public_key(key: Any) -> bool:
-    return isinstance(key, str) and key.strip().startswith("-----BEGIN")
+_is_pem_public_key = is_valid_pem
+
+
+def is_valid_pem_public_key(public_key: Any) -> bool:
+    """Return True iff public_key is a parseable PEM-encoded public key."""
+    if not _is_pem_public_key(public_key):
+        return False
+    try:
+        serialization.load_pem_public_key(
+            public_key.strip().encode("utf-8"), backend=default_backend()
+        )
+        return True
+    except Exception:
+        return False
+
+
+def build_bootstrap_request_signable(
+    node_id: str,
+    action: str,
+    payload: Any,
+    timestamp: float | int,
+) -> str:
+    """Build canonical JSON over {action, node_id, payload, timestamp}."""
+    if isinstance(timestamp, bool):
+        raise ValueError("timestamp must be a finite number")
+    ts = float(timestamp)
+    if not math.isfinite(ts):
+        raise ValueError("timestamp must be finite")
+    return _canonical_json(
+        {
+            "action": action,
+            "node_id": node_id,
+            "payload": {} if payload is None else payload,
+            "timestamp": ts,
+        }
+    )
+
+
+def _resolve_request_crypto(node_id: str, crypto_service=None):
+    """Return explicit crypto_service or local default singleton if node_id matches."""
+    if crypto_service is not None:
+        return crypto_service
+    try:
+        from ..services import crypto_service as _cs_mod
+
+        local_cs = getattr(_cs_mod, "crypto_service", None)
+        if local_cs is None or not callable(getattr(local_cs, "sign_message", None)):
+            return None
+        get_id = getattr(local_cs, "get_node_id", None)
+        if callable(get_id) and get_id() == node_id:
+            return local_cs
+    except Exception:
+        return None
+    return None
+
+
+def sign_bootstrap_request(
+    node_id: str,
+    action: str,
+    payload: Any,
+    crypto_service=None,
+    timestamp: float | None = None,
+) -> tuple[float, str] | None:
+    """Sign a bootstrap/relay/tunnel request with crypto_service.sign_message if available."""
+    signer = _resolve_request_crypto(node_id, crypto_service=crypto_service)
+    if signer is None:
+        return None
+    sign_fn = getattr(signer, "sign_message", None)
+    if not callable(sign_fn):
+        return None
+    ts = datetime.now(UTC).timestamp() if timestamp is None else float(timestamp)
+    if not math.isfinite(ts):
+        return None
+    signable = build_bootstrap_request_signable(node_id, action, payload, ts)
+    signature = sign_fn(signable)
+    if not isinstance(signature, str) or not signature.strip():
+        return None
+    return ts, signature
+
+
+def verify_bootstrap_request_signature(
+    node_id: str,
+    action: str,
+    payload: Any,
+    timestamp: Any,
+    signature: Any,
+    public_key: Any,
+    max_skew_sec: float = 300.0,
+    crypto_service=None,
+) -> tuple[bool, str]:
+    """
+    Fail-closed verification of a signed bootstrap/relay/tunnel request.
+    Checks finite timestamp skew within +-max_skew_sec and RSA-PSS/PEM signature
+    over canonical JSON {action, node_id, payload, timestamp}.
+    """
+    if not isinstance(node_id, str) or not node_id.strip():
+        return False, "invalid_node_id"
+    if not isinstance(action, str) or not action.strip():
+        return False, "invalid_action"
+
+    if timestamp is None or isinstance(timestamp, bool):
+        return False, "invalid_timestamp"
+    try:
+        ts = float(timestamp)
+    except (TypeError, ValueError):
+        return False, "invalid_timestamp"
+    if not math.isfinite(ts):
+        return False, "invalid_timestamp"
+
+    if isinstance(max_skew_sec, bool):
+        return False, "invalid_max_skew"
+    try:
+        skew_limit = float(max_skew_sec)
+    except (TypeError, ValueError):
+        return False, "invalid_max_skew"
+    if not math.isfinite(skew_limit) or skew_limit < 0:
+        return False, "invalid_max_skew"
+
+    now = datetime.now(UTC).timestamp()
+    if abs(now - ts) > skew_limit:
+        return False, "timestamp_out_of_range"
+
+    if not isinstance(signature, str) or not signature.strip():
+        return False, "missing_signature"
+    if not is_valid_pem_public_key(public_key):
+        return False, "invalid_public_key"
+
+    try:
+        signable = build_bootstrap_request_signable(node_id, action, payload, ts)
+    except Exception:
+        return False, "invalid_payload"
+
+    if crypto_service is not None:
+        verify_fn = getattr(crypto_service, "verify_signature", None)
+        if not callable(verify_fn):
+            return False, "crypto_service_unavailable"
+        try:
+            ok = verify_fn(signable, signature.strip(), public_key.strip())
+        except Exception:
+            return False, "invalid_signature"
+        return (True, "ok") if ok is True else (False, "invalid_signature")
+
+    try:
+        pub_obj = serialization.load_pem_public_key(
+            public_key.strip().encode("utf-8"), backend=default_backend()
+        )
+        sig_bytes = base64.b64decode(signature.strip(), validate=True)
+        pub_obj.verify(
+            sig_bytes,
+            signable.encode("utf-8"),
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH,
+            ),
+            hashes.SHA256(),
+        )
+        return True, "ok"
+    except Exception:
+        return False, "invalid_signature"
 
 
 @dataclass
@@ -461,12 +626,22 @@ class BootstrapClient:
             logger.error(f"Bootstrap client error: {e}")
             return []
 
-    async def register_node(self, registration: NodeRegistration) -> bool:
-        """Register local node with server."""
+    async def register_node(
+        self, registration: NodeRegistration, crypto_service=None
+    ) -> bool:
+        """Register local node with server (attaching request signature when signer is available)."""
         try:
-            resp = await self._request_with_failover(
-                "POST", "/register", json=registration.to_dict()
+            reg_payload = registration.to_dict()
+            body = dict(reg_payload)
+            signed = sign_bootstrap_request(
+                registration.node_id,
+                "register",
+                reg_payload,
+                crypto_service=crypto_service,
             )
+            if signed is not None:
+                body["timestamp"], body["signature"] = signed
+            resp = await self._request_with_failover("POST", "/register", json=body)
             return resp is not None and resp.status_code == 200 and resp.json().get("success", False)
         except Exception as e:
             logger.error(f"Bootstrap registration error: {e}")
@@ -495,10 +670,20 @@ class BootstrapClient:
             logger.error(f"Error fetching pending joins: {e}")
             return []
 
-    async def approve_join(self, group_id: str, node_id: str, approver_id: str) -> bool:
+    async def approve_join(
+        self, group_id: str, node_id: str, approver_id: str, crypto_service=None
+    ) -> bool:
         """Approve a pending join request."""
         try:
-            payload = {"node_id": node_id, "approver_id": approver_id}
+            payload: dict[str, Any] = {"node_id": node_id, "approver_id": approver_id}
+            signed = sign_bootstrap_request(
+                approver_id,
+                "approve_join",
+                {"group_id": group_id, "node_id": node_id},
+                crypto_service=crypto_service,
+            )
+            if signed is not None:
+                payload["timestamp"], payload["signature"] = signed
             resp = await self._request_with_failover(
                 "POST", f"/groups/{group_id}/approve", json=payload
             )
@@ -508,11 +693,23 @@ class BootstrapClient:
             return False
 
     async def set_group_rankings(
-        self, group_id: str, rankings: list[str], requester_id: str
+        self,
+        group_id: str,
+        rankings: list[str],
+        requester_id: str,
+        crypto_service=None,
     ) -> bool:
         """Set the node rankings for a group (must be a core node)."""
         try:
-            payload = {"rankings": rankings, "requester_id": requester_id}
+            payload: dict[str, Any] = {"rankings": rankings, "requester_id": requester_id}
+            signed = sign_bootstrap_request(
+                requester_id,
+                "set_rankings",
+                {"group_id": group_id, "rankings": rankings},
+                crypto_service=crypto_service,
+            )
+            if signed is not None:
+                payload["timestamp"], payload["signature"] = signed
             resp = await self._request_with_failover(
                 "POST", f"/groups/{group_id}/rankings", json=payload
             )
@@ -522,11 +719,26 @@ class BootstrapClient:
             return False
 
     async def set_core_nodes(
-        self, group_id: str, core_node_ids: list[str], requester_id: str
+        self,
+        group_id: str,
+        core_node_ids: list[str],
+        requester_id: str,
+        crypto_service=None,
     ) -> bool:
         """Update core nodes for a group after election (must be a core node)."""
         try:
-            payload = {"core_nodes": core_node_ids, "requester_id": requester_id}
+            payload: dict[str, Any] = {
+                "core_nodes": core_node_ids,
+                "requester_id": requester_id,
+            }
+            signed = sign_bootstrap_request(
+                requester_id,
+                "set_core_nodes",
+                {"group_id": group_id, "core_nodes": core_node_ids},
+                crypto_service=crypto_service,
+            )
+            if signed is not None:
+                payload["timestamp"], payload["signature"] = signed
             resp = await self._request_with_failover(
                 "POST", f"/groups/{group_id}/core-nodes", json=payload
             )

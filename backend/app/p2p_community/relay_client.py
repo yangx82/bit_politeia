@@ -3,8 +3,11 @@ import json
 import logging
 import ssl
 from collections.abc import Callable
+from urllib.parse import urlencode
 
 import websockets
+
+from .bootstrap_client import sign_bootstrap_request
 
 logger = logging.getLogger(__name__)
 
@@ -16,12 +19,18 @@ class RelayClient:
     """
 
     def __init__(
-        self, server_url: str, node_id: str, message_handler: Callable, verify_ssl: bool = True
+        self,
+        server_url: str,
+        node_id: str,
+        message_handler: Callable,
+        verify_ssl: bool = True,
+        crypto_service=None,
     ):
         self.ws_url: str
         self.node_id: str
         self.message_handler: Callable
         self.verify_ssl: bool
+        self.crypto_service = crypto_service
         self.websocket: websockets.WebSocketClientProtocol | None = None
         self.running: bool = False
         self._send_queue: asyncio.Queue = asyncio.Queue()
@@ -37,9 +46,21 @@ class RelayClient:
         self.node_id = node_id
         self.message_handler = message_handler  # Callback(message_dict)
         self.verify_ssl = verify_ssl
-        self.websocket = None
-        self.running = False
-        self._send_queue = asyncio.Queue()
+
+    def _build_authenticated_ws_url(self) -> str:
+        """Append signed ?timestamp=...&signature=... query params when signer is available."""
+        signed = sign_bootstrap_request(
+            self.node_id,
+            "relay_connect",
+            {},
+            crypto_service=self.crypto_service,
+        )
+        if signed is None:
+            return self.ws_url
+        ts, sig = signed
+        query = urlencode({"timestamp": str(ts), "signature": sig})
+        sep = "&" if "?" in self.ws_url else "?"
+        return f"{self.ws_url}{sep}{query}"
 
     async def start(self) -> None:
         """Start the relay client (connect and listen)."""
@@ -74,6 +95,7 @@ class RelayClient:
                     ssl_context.verify_mode = ssl.CERT_NONE
                     logger.warning("RelayClient: SSL verification disabled.")
 
+                connect_url = self._build_authenticated_ws_url()
                 logger.info(f"RelayClient: Connecting to {self.ws_url}...")
 
                 # websockets.connect handles ssl context via 'ssl' param
@@ -82,7 +104,7 @@ class RelayClient:
                 # Added keep-alive settings (ping_interval=None to disable automatic ping, we do application level)
                 # Actually proper WS ping/pong is better, but app-level ensures full stack works
                 async with websockets.connect(
-                    self.ws_url,
+                    connect_url,
                     ssl=ssl_context,
                     origin=websockets.typing.Origin("http://localhost"),
                     ping_interval=20,

@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
+from typing import Any
 
-from fastapi import WebSocket
+from fastapi import WebSocket, status
 
 logger = logging.getLogger(__name__)
 
@@ -17,15 +18,76 @@ class RelayManager:
         # Map node_id -> WebSocket
         self.active_connections: dict[str, WebSocket] = {}
 
-    async def connect(self, node_id: str, websocket: WebSocket):
+    async def connect(
+        self,
+        node_id: str,
+        websocket: WebSocket,
+        timestamp: Any = None,
+        signature: str | None = None,
+    ) -> bool:
+        from .bootstrap_service import (
+            bootstrap_service,
+            is_valid_pem_public_key,
+            verify_bootstrap_request_signature,
+        )
+
+        query_params = getattr(websocket, "query_params", None)
+        if timestamp is None and query_params is not None:
+            timestamp = query_params.get("timestamp")
+        if signature is None and query_params is not None:
+            signature = query_params.get("signature")
+
+        peer = bootstrap_service._peers.get(node_id)
+        if peer is None or not is_valid_pem_public_key(peer.public_key):
+            logger.warning(
+                f"Relay: Rejected WebSocket connection for unregistered/invalid-key node {node_id}"
+            )
+            await websocket.close(
+                code=status.WS_1008_POLICY_VIOLATION,
+                reason="Unauthorized: node not registered with valid public key",
+            )
+            return False
+
+        ok, reason = verify_bootstrap_request_signature(
+            node_id=node_id,
+            action="relay_connect",
+            payload={},
+            timestamp=timestamp,
+            signature=signature,
+            public_key=peer.public_key,
+        )
+        if ok is not True:
+            logger.warning(f"Relay: Rejected WebSocket connection for {node_id}: {reason}")
+            await websocket.close(
+                code=status.WS_1008_POLICY_VIOLATION,
+                reason=f"Unauthorized: {reason}",
+            )
+            return False
+
+        existing = self.active_connections.get(node_id)
+        if existing is not None and existing is not websocket:
+            logger.info(f"Relay: Replacing existing authenticated WebSocket for node {node_id}")
+            try:
+                await existing.close(
+                    code=status.WS_1000_NORMAL_CLOSURE,
+                    reason="Replaced by newer authenticated connection",
+                )
+            except Exception:
+                pass
+
         await websocket.accept()
         self.active_connections[node_id] = websocket
-        logger.info(f"Relay: Node {node_id} connected via WebSocket")
+        logger.info(f"Relay: Node {node_id} connected via authenticated WebSocket")
+        return True
 
-    def disconnect(self, node_id: str):
-        if node_id in self.active_connections:
-            del self.active_connections[node_id]
-            logger.info(f"Relay: Node {node_id} disconnected")
+    def disconnect(self, node_id: str, websocket: WebSocket | None = None):
+        current = self.active_connections.get(node_id)
+        if current is None:
+            return
+        if websocket is not None and current is not websocket:
+            return
+        del self.active_connections[node_id]
+        logger.info(f"Relay: Node {node_id} disconnected")
 
     async def route_message(self, sender_id: str, recipient_id: str, payload: dict) -> bool:
         """

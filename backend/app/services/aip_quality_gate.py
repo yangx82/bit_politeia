@@ -21,6 +21,9 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1251,6 +1254,54 @@ class StructuralDuplicateDetector:
 # Dimension 5: Execution-Guided Test Discovery & AST Micro-Mutation Tester
 # ============================================================================
 
+def _exec_module_tests_in_subprocess(
+    source_code: str,
+    test_func_names: list[str],
+    timeout_sec: float = 10.0,
+) -> tuple[bool, str]:
+    """Execute candidate module and discovered test functions in an isolated subprocess."""
+    from app.agent.sandbox import _build_safe_env
+
+    epilogue = (
+        "\n\n# --- AIP Quality Gate Isolated Test Runner ---\n"
+        f"for _aip_tf_name in {list(test_func_names)!r}:\n"
+        "    _aip_fn = globals().get(_aip_tf_name)\n"
+        "    if callable(_aip_fn):\n"
+        "        _aip_fn()\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="aip_qgate_") as tmpdir:
+        runner_path = os.path.join(tmpdir, "aip_runner.py")
+        with open(runner_path, "w", encoding="utf-8") as f:
+            f.write(source_code)
+            f.write(epilogue)
+
+        safe_env = _build_safe_env(tmpdir)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", runner_path],
+                cwd=tmpdir,
+                env=safe_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "Execution timed out"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
+        if proc.returncode == 0:
+            return True, ""
+
+        err_output = (proc.stderr or proc.stdout or "").strip()
+        if err_output:
+            return False, err_output.splitlines()[-1].strip()
+        return False, f"Process exited with code {proc.returncode}"
+
+
 class ASTMutationTester:
     """
     Layer 4 (Meta TestGen-LLM / MuTAP Mutation Gate):
@@ -1403,18 +1454,12 @@ class ASTMutationTester:
         ]
         module_src = ast.unparse(module_tree)
 
-        # 1. Execute base module and run all discovered test_* functions
-        ns: dict[str, Any] = {"__name__": "__aip_sandbox__"}
-        try:
-            exec(compile(module_src, "<aip_candidate>", "exec"), ns)
-            for tf_name in test_func_names:
-                fn = ns.get(tf_name)
-                if callable(fn):
-                    fn()
-        except Exception as e:
+        # 1. Execute base module and run all discovered test_* functions in an isolated subprocess
+        ok, err_msg = _exec_module_tests_in_subprocess(module_src, test_func_names)
+        if not ok:
             return {
                 "passed": False,
-                "error": f"Unit test execution failed: {type(e).__name__}: {e}",
+                "error": f"Unit test execution failed: {err_msg}",
                 "tests_run": len(test_func_names),
                 "uninvoked_tests": uninvoked_tests,
                 "mutation_kill_rate": 0.0,
@@ -1430,23 +1475,15 @@ class ASTMutationTester:
                 "mutation_kill_rate": 0.0,
             }
 
-        # 2. Run AST Micro-Mutation Testing against discovered test_* functions
+        # 2. Run AST Micro-Mutation Testing against discovered test_* functions in isolated subprocesses
         mutants = cls.generate_ast_mutants(module_src, max_mutants=4)
         killed = 0
         survived_descriptions = []
 
         if mutants and test_func_names:
             for desc, m_src in mutants:
-                m_ns: dict[str, Any] = {"__name__": "__aip_mutant__"}
-                mutant_killed = False
-                try:
-                    exec(compile(m_src, "<aip_mutant>", "exec"), m_ns)
-                    for tf_name in test_func_names:
-                        fn = m_ns.get(tf_name)
-                        if callable(fn):
-                            fn()
-                except Exception:
-                    mutant_killed = True
+                m_ok, _ = _exec_module_tests_in_subprocess(m_src, test_func_names)
+                mutant_killed = not m_ok
 
                 if mutant_killed:
                     killed += 1
