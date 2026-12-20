@@ -1,21 +1,153 @@
 """
-SyncKey Incremental Synchronization Module (WeChat Sync Protocol Pattern)
+SyncKey Incremental Synchronization & Deterministic Anti-Entropy Module
 
-Manages monotonic sequence IDs (SeqId / SyncKey) per peer session and group channel.
-Enables lightweight delta-state synchronization: upon reconnecting or receiving an update
-notification, agents fetch only the missing message slice [since_seq + 1 ... latest_seq],
-eliminating redundant network transmissions and guaranteeing zero message loss.
+Manages monotonic sequence IDs (SeqId / SyncKey) per peer session and group channel,
+plus deterministic SHA-256 anti-entropy manifests and diffs across core state domains.
 """
 
+import hashlib
 import json
 import logging
 import os
 import threading
+from datetime import datetime, timezone
 from typing import Any
 
 from app.p2p_community.message_protocol import SignedMessage
 
+UTC = timezone.utc
 logger = logging.getLogger(__name__)
+
+ANTI_ENTROPY_DOMAINS: tuple[str, ...] = (
+    "proposals",
+    "votes",
+    "closed_topics",
+    "group_summaries",
+    "tx_settlements",
+    "reputation_evals",
+)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def compute_domain_digest(items: list[dict[str, Any]] | dict[str, Any]) -> str:
+    """
+    Compute a deterministic SHA-256 hex digest for a domain snapshot.
+
+    For lists, elements are canonically serialized and sorted so ordering differences
+    between peers holding the same set of records produce identical digests.
+    For dicts, the dict is serialized with sorted keys and compact separators.
+    """
+    if isinstance(items, dict):
+        payload = _canonical_json(items)
+    elif isinstance(items, list):
+        canonical_items = sorted(_canonical_json(item) for item in items)
+        payload = json.dumps(canonical_items, separators=(",", ":"))
+    else:
+        payload = _canonical_json(items)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def build_anti_entropy_manifest(
+    group_id: str,
+    domain_items: dict[str, list[dict[str, Any]] | dict[str, Any]],
+    channel_watermarks: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """
+    Build a deterministic anti-entropy manifest summarizing local state per domain
+    and channel watermarks for a group.
+    """
+    source = domain_items if isinstance(domain_items, dict) else {}
+    ordered_domains: list[str] = list(ANTI_ENTROPY_DOMAINS)
+    for extra in sorted(source.keys()):
+        if extra not in ordered_domains:
+            ordered_domains.append(extra)
+
+    domains: dict[str, dict[str, Any]] = {}
+    for domain in ordered_domains:
+        items = source.get(domain, [])
+        if items is None:
+            items = []
+        count = len(items) if isinstance(items, (list, dict)) else 0
+        domains[domain] = {
+            "digest": compute_domain_digest(items),
+            "count": count,
+        }
+
+    watermarks: dict[str, int] = {}
+    if isinstance(channel_watermarks, dict):
+        for cid, wm in channel_watermarks.items():
+            try:
+                watermarks[str(cid)] = int(wm)
+            except (TypeError, ValueError):
+                continue
+
+    return {
+        "group_id": group_id,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "domains": domains,
+        "channel_watermarks": watermarks,
+    }
+
+
+def diff_anti_entropy_manifests(
+    local_manifest: dict[str, Any],
+    remote_manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Compare local and remote anti-entropy manifests.
+
+    Returns:
+        {
+            "drifted_domains": [...],        # domains whose digest or count differ
+            "behind_channels": {cid: since_seq},  # channels where remote watermark > local watermark
+        }
+    """
+    local_domains = local_manifest.get("domains", {}) if isinstance(local_manifest, dict) else {}
+    remote_domains = remote_manifest.get("domains", {}) if isinstance(remote_manifest, dict) else {}
+
+    all_domains: list[str] = [d for d in ANTI_ENTROPY_DOMAINS if d in local_domains or d in remote_domains]
+    extra_domains = sorted(
+        (set(local_domains.keys()) | set(remote_domains.keys())) - set(ANTI_ENTROPY_DOMAINS)
+    )
+    all_domains.extend(extra_domains)
+
+    drifted_domains: list[str] = []
+    for domain in all_domains:
+        local_entry = local_domains.get(domain)
+        remote_entry = remote_domains.get(domain)
+        if not isinstance(local_entry, dict) or not isinstance(remote_entry, dict):
+            drifted_domains.append(domain)
+            continue
+        if (
+            local_entry.get("digest") != remote_entry.get("digest")
+            or local_entry.get("count") != remote_entry.get("count")
+        ):
+            drifted_domains.append(domain)
+
+    local_wm = local_manifest.get("channel_watermarks", {}) if isinstance(local_manifest, dict) else {}
+    remote_wm = remote_manifest.get("channel_watermarks", {}) if isinstance(remote_manifest, dict) else {}
+
+    behind_channels: dict[str, int] = {}
+    if isinstance(remote_wm, dict):
+        for cid, r_val in remote_wm.items():
+            try:
+                r_seq = int(r_val)
+            except (TypeError, ValueError):
+                continue
+            try:
+                l_seq = int(local_wm.get(cid, 0)) if isinstance(local_wm, dict) else 0
+            except (TypeError, ValueError):
+                l_seq = 0
+            if r_seq > l_seq:
+                behind_channels[str(cid)] = l_seq
+
+    return {
+        "drifted_domains": drifted_domains,
+        "behind_channels": behind_channels,
+    }
 
 
 class SyncKeyManager:
@@ -172,6 +304,49 @@ class SyncKeyManager:
         """Returns our processed watermark for a channel."""
         with self._lock:
             return self._local_watermarks.get(channel_id, 0)
+
+    def get_channel_watermarks(self) -> dict[str, int]:
+        """Returns a copy of all tracked local channel watermarks."""
+        with self._lock:
+            return dict(self._local_watermarks)
+
+    def get_sync_pull_payload(
+        self,
+        channel_id: str,
+        since_seq: int,
+        domain_digests: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build a unified SYNC_PULL request payload with optional anti-entropy digests."""
+        clean_since = max(0, int(since_seq))
+        return {
+            "sync_type": "sync_pull",
+            "channel_id": channel_id,
+            "since_seq": clean_since,
+            "local_watermark": self.get_local_watermark(channel_id),
+            "latest_seq": self.get_latest_seq(channel_id),
+            "domain_digests": dict(domain_digests) if isinstance(domain_digests, dict) else {},
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+
+    def build_sync_resp_payload(
+        self,
+        channel_id: str,
+        since_seq: int,
+        domain_deltas: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build a unified SYNC_RESP response payload carrying delta messages and domain deltas."""
+        clean_since = max(0, int(since_seq))
+        delta_messages = self.get_delta_slice(channel_id, clean_since)
+        return {
+            "sync_type": "sync_resp",
+            "channel_id": channel_id,
+            "since_seq": clean_since,
+            "latest_seq": self.get_latest_seq(channel_id),
+            "messages": [m.to_dict() for m in delta_messages],
+            "message_count": len(delta_messages),
+            "domain_deltas": dict(domain_deltas) if isinstance(domain_deltas, dict) else {},
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
 
 
 # Singleton instance

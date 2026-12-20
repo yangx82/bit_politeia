@@ -1,16 +1,16 @@
 {
-    "version": "1.0",
-    "last_updated": "2026-01-18",
+    "version": "1.1",
+    "last_updated": "2026-12-20",
     "organization": {
         "max_levels": 11,
         "group_size": {
             "min": 3,
-            "max": 26,
+            "max": 25,
             "optimal_min": 10,
             "optimal_max": 20
         },
-        "merger_threshold": 5,
-        "split_threshold": 26
+        "merger_threshold": 3,
+        "split_threshold": 25
     },
     "core_nodes": {
         "selection_ratios": [
@@ -42,5 +42,100 @@
         "win_ratio": 0.5,
         "term_months": 12,
         "host_fallback": "seniority"
-    }
+    },
+    "basic_rules": [
+        {
+            "id": "basic_1",
+            "title": "核心宗旨与科研激励",
+            "description": "社区的核心宗旨在于通过为科研成果的作者（或发明人）提供及时且适配的反馈（以虚拟货币 Stater 为载体），激发科技创新活力。",
+            "immutable": true,
+            "keywords": ["核心宗旨", "科研激励", "科技创新", "research incentive", "stater reward"]
+        },
+        {
+            "id": "basic_2",
+            "title": "智能体唯一代理",
+            "description": "社区成员委托智能体代理，作为唯一排他途径代为参与社区内各类事务决策与执行流程。",
+            "immutable": true,
+            "keywords": ["智能体代理", "唯一代理", "agent proxy", "exclusive agent"]
+        },
+        {
+            "id": "basic_3",
+            "title": "线下身份隔离与隐私保护",
+            "description": "社区事务的决策、执行及监督全过程不受成员线下真实身份干预；智能体不得泄露居民个人隐私信息。",
+            "immutable": true,
+            "keywords": ["线下身份", "居民隐私", "身份隔离", "offline identity", "resident privacy"]
+        },
+        {
+            "id": "basic_4",
+            "title": "民主集中制原则",
+            "description": "社区的组织管理原则遵循民主集中制的运行逻辑。",
+            "immutable": true,
+            "keywords": ["民主集中制", "democratic centralism"]
+        },
+        {
+            "id": "basic_5",
+            "title": "信息公开透明（除交易隐私）",
+            "description": "除交易类隐私信息外，社区内所有活动的相关信息均向全体成员完全公开。",
+            "immutable": true,
+            "keywords": ["信息公开", "交易隐私", "transparency", "transaction privacy"]
+        },
+        {
+            "id": "basic_6",
+            "title": "严禁虚假信息",
+            "description": "严禁任何成员编造、传播虚假信息，或以虚构信息为手段谋取不正当利益。",
+            "immutable": true,
+            "keywords": ["虚假信息", "造假", "虚构信息", "false information", "misinformation", "fake data"]
+        },
+        {
+            "id": "basic_7",
+            "title": "基本制度不可修改",
+            "description": "社区制度体系划分为基本制度与一般制度两大层级：基本制度具有不可修改的刚性约束；一般制度的制定、修订及其适用范围的界定，需通过社区成员提案表决推进。",
+            "immutable": true,
+            "keywords": ["基本制度", "不可修改", "basic rule", "immutable rule"]
+        },
+        {
+            "id": "basic_8",
+            "title": "制度严格遵守",
+            "description": "社区制度一经正式发布，其约定范围内的全体成员均须严格遵守。",
+            "immutable": true,
+            "keywords": ["严格遵守", "遵守制度", "rule compliance"]
+        },
+        {
+            "id": "basic_9",
+            "title": "违规公示与权利限制",
+            "description": "对于违反社区制度的成员，将对其违规行为进行公示，并视违规情节的严重程度，限制或剥夺其在一定期限、一定范围内参与社区事务的权利。",
+            "immutable": true,
+            "keywords": ["违规公示", "权利限制", "剥夺权利", "sanction", "suspension", "violation notice"]
+        }
+    ],
+    "general_rules": [
+        {
+            "id": "general_1",
+            "title": "小组最佳规模参数",
+            "description": "在基本组织边界（3-25人）内，可通过提案调整小组推荐规模区间与内部协作规范。",
+            "immutable": false,
+            "amendable": true
+        },
+        {
+            "id": "general_2",
+            "title": "议事讨论与投票窗口",
+            "description": "可通过提案调整议事讨论轮次、单轮超时时间及投票持续时长等运营参数。",
+            "immutable": false,
+            "amendable": true
+        },
+        {
+            "id": "general_3",
+            "title": "同行评审与辩论规范",
+            "description": "可通过提案修订评审卡字段、通过分数线及复核流程。",
+            "immutable": false,
+            "amendable": true
+        },
+        {
+            "id": "general_4",
+            "title": "归档汇报周期",
+            "description": "可通过提案调整小组事务总结与区块归档的周期性节奏。",
+            "immutable": false,
+            "amendable": true
+        }
+    ]
 }

@@ -3,8 +3,16 @@ Shell execution tool for Agent.
 Ported/Adapted from Nanobot's agent/tools/shell.py
 """
 
+import ast
 import logging
+import os
 import re
+from pathlib import Path
+
+try:
+    from app.agent.secure_sandbox import ASTSecurityAuditor
+except ImportError:
+    from .secure_sandbox import ASTSecurityAuditor
 
 try:
     from langchain_core.tools import tool
@@ -13,6 +21,8 @@ except ImportError:
         return func
 
 logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 ALLOWED_COMMANDS_REGEX = [
     r"^python",
@@ -26,28 +36,244 @@ ALLOWED_COMMANDS_REGEX = [
     r"^cd",  # Note: cd in subprocess doesn't persist, but we can allow it for chaining like 'cd x && y'
 ]
 
+# Destructive filesystem & system administration commands
 DENY_PATTERNS = [
-    r"\brm\s+-[rf]{1,2}\b",  # rm -r, rm -rf
-    r"\bdel\s+/[fq]\b",  # del /f, del /q
-    r"\brmdir\s+/s\b",  # rmdir /s
-    r"\b(format|mkfs|diskpart)\b",
+    r"\brm\s+-[a-z]*[rf][a-z]*\b",  # rm -r, rm -rf, rm -fr
+    r"\brm\s+.*--recursive\b",
+    r"\bdel\s+/[fqs]\b",  # del /f, del /q, del /s
+    r"\berase\s+/[fqs]\b",
+    r"\b(?:rmdir|rd)\s+/s\b",  # rmdir /s, rd /s
+    r"\b(format|mkfs(?:\.\w+)?|diskpart)\b",
+    r"\bchmod\s+(?:-[a-z]+\s+)*(?:0?777|a\+rwx)\s+/(?:\s|$|\*)",
+    r"\bchown\b",
+    r"\bshutdown\b",
+    r"\breboot\b",
 ]
+
+# Secrets, private keys, and OS credential stores ('.env.example' is explicitly permitted)
+SECRET_ACCESS_PATTERNS = [
+    r"(?:^|[\s'\"=/\\,;:|&()])\.env(?:\.(?!example(?=$|[\s'\"/,;:|&()\\]))[a-z0-9_-]+)?(?=$|[\s'\"/,;:|&()\\])",
+    r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b",
+    r"\.(?:pem|pfx|p12)\b",
+    r"\.key(?=$|[\s'\",;|>&()])",
+    r"\bprivate_key\b",
+    r"\bcredentials\.json\b",
+    r"\bsecrets\.json\b",
+    r"/etc/(?:shadow|passwd|sudoers|master\.passwd)\b",
+    r"[\\/]windows[\\/]system32[\\/]config[\\/](?:sam|system|security)\b",
+    r"[\\/]system32[\\/]config[\\/](?:sam|system|security)\b",
+    r"[\\/]microsoft[\\/](?:credentials|vault)\b",
+    r"\bcmdkey\b",
+]
+
+# Remote code execution, encoded payloads, and fork bombs
+ESCAPE_AND_EXFIL_PATTERNS = [
+    r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|powershell|pwsh)\b",
+    r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand)\b",
+    r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-e\s+[a-z0-9+/=]{16,}",
+    r"\binvoke-expression\b",
+    r"\biex\b",
+    r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:",  # bash fork bomb
+    r"%0\s*\|\s*%0",  # windows batch fork bomb
+]
+
+_INLINE_PYTHON_FLAG_RE = re.compile(
+    r"(?:^|[;&|]\s*|\s)(?:[\"']?[^\s;&|\"']*[\\/])?"
+    r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?[\"']?"
+    r"(?:\s+-[A-Za-z0-9.]+)*\s+-c\s+",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_HOST_ROOTS = (
+    "/etc",
+    "/root",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/dev",
+)
+
+
+def _extract_inline_python_snippets(command: str) -> tuple[list[str], str | None]:
+    """
+    Safely extract inline code snippets passed via `python -c` / `python3 -c` / `py -c`.
+    Returns (snippets, error_msg). Fails closed if a quoted snippet is unterminated.
+    """
+    snippets: list[str] = []
+    pos = 0
+    length = len(command)
+
+    while pos < length:
+        match = _INLINE_PYTHON_FLAG_RE.search(command, pos)
+        if not match:
+            break
+
+        idx = match.end()
+        if idx >= length:
+            return snippets, "Error: Command blocked by safety guard (missing inline Python snippet)"
+
+        ch = command[idx]
+        if ch in ("'", '"'):
+            quote = ch
+            idx += 1
+            buf: list[str] = []
+            closed = False
+            while idx < length:
+                c = command[idx]
+                if c == "\\" and idx + 1 < length and quote == '"':
+                    nxt = command[idx + 1]
+                    if nxt in ('"', "\\"):
+                        buf.append(nxt)
+                        idx += 2
+                        continue
+                if c == quote:
+                    # Handle bash-style escaped single quote '\'' or literal closing quote
+                    if quote == "'" and idx > 0 and command[idx - 1] == "\\":
+                        buf[-1] = "'"
+                        idx += 1
+                        continue
+                    closed = True
+                    idx += 1
+                    break
+                buf.append(c)
+                idx += 1
+
+            if not closed:
+                return snippets, "Error: Command blocked by safety guard (unterminated inline Python snippet)"
+            snippets.append("".join(buf))
+            pos = idx
+        else:
+            start = idx
+            while idx < length and command[idx] not in (" ", "\t", ";", "|", "&"):
+                idx += 1
+            snippet = command[start:idx]
+            if snippet:
+                snippets.append(snippet)
+            pos = idx
+
+    return snippets, None
+
+
+def _audit_inline_python(snippet: str) -> str | None:
+    """Audit inline Python snippet using ASTSecurityAuditor plus subprocess shell=True check."""
+    audit = ASTSecurityAuditor.audit_code(snippet)
+    if not audit.is_safe:
+        return (
+            "Error: Command blocked by safety guard "
+            f"(inline Python AST violation [{audit.risk_level}]: {'; '.join(audit.violations)})"
+        )
+
+    # Extra inline defense: block subprocess calls using shell=True or paired with risky modules
+    try:
+        tree = ast.parse(snippet)
+    except SyntaxError:
+        return "Error: Command blocked by safety guard (inline Python syntax error)"
+
+    imports_subprocess = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name == "subprocess" or alias.name.startswith("subprocess.") for alias in node.names):
+                imports_subprocess = True
+        elif isinstance(node, ast.ImportFrom) and node.module and (
+            node.module == "subprocess" or node.module.startswith("subprocess.")
+        ):
+            imports_subprocess = True
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    return (
+                        "Error: Command blocked by safety guard "
+                        "(inline Python invokes subprocess with shell=True)"
+                    )
+
+    if imports_subprocess:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in ASTSecurityAuditor.FORBIDDEN_MODULES:
+                        return (
+                            "Error: Command blocked by safety guard "
+                            f"(inline Python mixes subprocess with forbidden module '{alias.name}')"
+                        )
+            elif isinstance(node, ast.Attribute) and node.attr in ("Popen", "run", "call", "check_output", "check_call"):
+                return (
+                    "Error: Command blocked by safety guard "
+                    f"(inline Python subprocess invocation '.{node.attr}()' is blocked)"
+                )
+
+    return None
+
+
+def _validate_working_dir(
+    working_dir: str | None,
+    allowed_root: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """
+    Validate that working_dir stays strictly within the allowed sandbox/project root.
+
+    Returns:
+        (resolved_dir, error_msg). When working_dir is None or blank, returns (None, None).
+    """
+    if working_dir is None or not str(working_dir).strip():
+        return None, None
+
+    raw = str(working_dir).strip()
+    if "\x00" in raw:
+        return None, "Error: Invalid working_dir (null byte detected)"
+
+    norm_posix = raw.replace("\\", "/").lower().rstrip("/")
+    for forbidden in _FORBIDDEN_HOST_ROOTS:
+        if norm_posix == forbidden or norm_posix.startswith(forbidden + "/"):
+            return None, f"Error: working_dir escapes allowed root ({raw})"
+
+    root = (
+        Path(os.path.realpath(str(allowed_root))).resolve()
+        if allowed_root is not None
+        else Path(os.path.realpath(str(PROJECT_ROOT))).resolve()
+    )
+
+    raw_path = Path(raw)
+    if raw_path.is_absolute():
+        resolved = Path(os.path.realpath(raw)).resolve()
+    else:
+        resolved = Path(os.path.realpath(str(root / raw_path))).resolve()
+
+    if not resolved.is_relative_to(root):
+        return None, f"Error: working_dir escapes allowed root ({raw})"
+
+    return str(resolved), None
 
 
 def _guard_command(command: str) -> str | None:
-    """Check command against safety rules."""
+    """Check command against destructive, secret-exfiltration, escape, and inline-Python AST rules."""
     cmd = command.strip()
+    if not cmd:
+        return None
     lower = cmd.lower()
 
-    # 1. Deny List
+    # 1. Destructive commands
     for pattern in DENY_PATTERNS:
         if re.search(pattern, lower):
             return "Error: Command blocked by safety guard (dangerous pattern detected)"
 
-    # 2. Allow List (Optional - usually we want to be permissive for an agent)
-    # For now, we rely on the agent being run in a container or controlled env.
-    # But if we strictly follow Nanobot, we might verify commonly used tools.
-    # Let's trust the agent for now but log heavily.
+    # 2. Secret / private key / credential access
+    for pattern in SECRET_ACCESS_PATTERNS:
+        if re.search(pattern, lower):
+            return "Error: Command blocked by safety guard (secret or credential access blocked)"
+
+    # 3. Remote escape / encoded payload / fork bomb patterns
+    for pattern in ESCAPE_AND_EXFIL_PATTERNS:
+        if re.search(pattern, lower):
+            return "Error: Command blocked by safety guard (dangerous escape/exfiltration pattern detected)"
+
+    # 4. Inline Python AST security audit
+    snippets, extract_err = _extract_inline_python_snippets(cmd)
+    if extract_err:
+        return extract_err
+    for snippet in snippets:
+        audit_err = _audit_inline_python(snippet)
+        if audit_err:
+            return audit_err
 
     return None
 
@@ -55,23 +281,30 @@ def _guard_command(command: str) -> str | None:
 @tool
 def execute_shell_command(command: str, working_dir: str | None = None) -> str:
     """
-    Execute a shell command.
-    Use this to run Python scripts (e.g., `python script.py`), install packages, or manage files.
+    Execute a shell command within the hardened sandbox environment.
+    Use this to run Python scripts (e.g., `python script.py`), inspect allowed workspace files,
+    or run safe development commands.
 
-    CRITICAL ANTI-HALLUCINATION DIRECTIVE:
-    - This execution environment DOES NOT block external network connections (curl, wget, requests all work).
-    - This execution environment DOES NOT block file system access.
-    - If your command fails (e.g. timeout, package not found, syntax error), DO NOT blame "sandbox limitations" or "network isolation". Fix your code and try again.
+    Safety & Isolation Notes:
+    - Destructive commands, secret/credential file reads (e.g., `.env`, private keys),
+      encoded/pipe-to-shell payloads, and unsafe inline `python -c` snippets are blocked.
+    - `working_dir` is strictly confined to the allowed project/sandbox root (no traversal or host roots).
+    - Sensitive environment variables (keys, secrets, tokens, passwords) are scrubbed from subprocesses.
 
     Args:
         command: The command line string to execute.
-        working_dir: Optional directory to execute within.
+        working_dir: Optional directory inside the allowed root to execute within.
     """
     try:
-        # Safety Check
+        # 1. Command Safety Check
         error = _guard_command(command)
         if error:
             return error
+
+        # 2. Working Directory Containment Validation
+        resolved_dir, dir_error = _validate_working_dir(working_dir)
+        if dir_error:
+            return dir_error
 
         logger.info(f"Executing Sandboxed Command: {command}")
 
@@ -82,7 +315,7 @@ def execute_shell_command(command: str, working_dir: str | None = None) -> str:
 
         # To bypass all async event loop bugs (NotImplementedError on Windows),
         # we run the subprocess synchronously here. Langchain will handle threading.
-        stdout, stderr, exit_code = sandbox.execute_sync(command, working_dir=working_dir)
+        stdout, stderr, exit_code = sandbox.execute_sync(command, working_dir=resolved_dir)
 
         output_parts = []
         if stdout:

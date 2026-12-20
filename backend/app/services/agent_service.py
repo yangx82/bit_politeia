@@ -87,6 +87,10 @@ from .spill_store import spill_store
 from .context_pruner import tool_result_pruner, compaction_engine
 from .session_event_log import session_event_log
 from .scoped_subagent import scoped_subagent_manager, ToolFilter
+from ..agent.bilateral_review import ConflictAuditLog
+from .agent_economy_bridge import AgentEconomyBridge
+from .agent_p2p_router import AgentP2PRouter
+from .agent_scheduler import AgentScheduler
 
 
 class AgentService:
@@ -163,6 +167,13 @@ class AgentService:
         self.archive_manager = None
         ledger_path = str(self.data_dir / "ledger.json")
         self.ledger = Ledger(storage_path=ledger_path)
+        # Collaborator helpers (keep self.scheduler as AsyncIOScheduler for tools_cron.py & internal jobs)
+        self.agent_scheduler = AgentScheduler(self)
+        self.p2p_router = AgentP2PRouter(self)
+        self.economy_bridge = AgentEconomyBridge(self)
+        self.conflict_audit_log = ConflictAuditLog(
+            storage_path=self.data_dir / "conflict_audit_log.jsonl"
+        )
         # Register transaction event callback for broadcasting
         self.ledger.set_event_callback(self._on_transaction_completed)
         self.resident_memory = ResidentMemory()
@@ -192,197 +203,7 @@ class AgentService:
 
     def start_scheduler(self):
         """Start the scheduler and add background jobs."""
-        try:
-            # Add jobs only once
-            if not getattr(self, "_jobs_added", False):
-                self.scheduler.add_job(
-                    "app.services.agent_service:trigger_scheduled_task_proxy",
-                    "cron",
-                    hour=0,
-                    minute=0,
-                    misfire_grace_time=3600,
-                    id="periodic_brief_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:run_literature_watcher_proxy",
-                    "cron",
-                    hour=0,
-                    minute=30,
-                    misfire_grace_time=3600,
-                    id="periodic_literature_watcher_job",
-                    replace_existing=True,
-                )
-                if os.getenv("AGENT_AUTO_EVOLUTION_ENABLED", "false").lower() == "true":
-                    interval_hours = int(os.getenv("AGENT_AUTO_EVOLUTION_INTERVAL_HOURS", "6"))
-                    first_run = datetime.now(UTC) + timedelta(seconds=60)
-                    self.scheduler.add_job(
-                        "app.services.agent_service:run_evolution_watcher_proxy",
-                        "interval",
-                        hours=interval_hours,
-                        next_run_time=first_run,
-                        misfire_grace_time=3600,
-                        id="periodic_evolution_watcher_job",
-                        replace_existing=True,
-                    )
-                    self.scheduler.add_job(
-                        "app.services.agent_service:run_github_radar_proxy",
-                        "interval",
-                        days=7,
-                        next_run_time=datetime.now(UTC) + timedelta(minutes=15),
-                        misfire_grace_time=7200,
-                        id="weekly_github_radar_job",
-                        replace_existing=True,
-                    )
-                self.scheduler.add_job(
-                    "app.services.agent_service:process_network_inbox_proxy",
-                    "interval",
-                    seconds=30,
-                    misfire_grace_time=15,
-                    id="network_inbox_job",
-                    replace_existing=True,
-                )
-                import random
-                phase_jitter = random.randint(5, 30)
-                first_batch_run = datetime.now(UTC) + timedelta(seconds=phase_jitter)
-                self.scheduler.add_job(
-                    "app.services.agent_service:process_periodic_p2p_backlog_proxy",
-                    "interval",
-                    minutes=self.p2p_periodic_interval_minutes,
-                    next_run_time=first_batch_run,
-                    misfire_grace_time=60,
-                    id="periodic_p2p_batch_job",
-                    replace_existing=True,
-                )
-                # Daily Group-Ranked AIP Proposal Audit & Archiving Job
-                target_hour, _, _, _ = self.get_node_group_rank_hour()
-                self.scheduler.add_job(
-                    "app.services.agent_service:daily_group_aip_audit_proxy",
-                    "cron",
-                    hour=target_hour,
-                    minute=0,
-                    misfire_grace_time=3600,
-                    id="daily_group_aip_audit_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:sync_network_proxy",
-                    "interval",
-                    minutes=2,
-                    id="sync_network_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:nightly_maintenance_pipeline_proxy",
-                    "cron",
-                    hour=2,
-                    minute=0,
-                    id="nightly_maintenance_pipeline_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:check_tasks_monitor_proxy",
-                    "interval",
-                    minutes=5,
-                    next_run_time=datetime.now(UTC),
-                    id="task_monitor_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:check_governance_proposals_proxy",
-                    "interval",
-                    minutes=2,
-                    next_run_time=datetime.now(UTC),
-                    id="governance_monitor_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:retry_failed_messages_proxy",
-                    "interval",
-                    minutes=10,
-                    next_run_time=datetime.now(UTC),
-                    id="retry_messages_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:system_health_monitor_proxy",
-                    "interval",
-                    minutes=15,
-                    id="system_health_monitor_job",
-                    replace_existing=True,
-                )
-                self.scheduler.add_job(
-                    "app.services.agent_service:check_unhandled_messages_proxy",
-                    "interval",
-                    minutes=5,
-                    id="unhandled_msg_watchdog",
-                    replace_existing=True,
-                )
-                # Gossip State Sync: Periodic state synchronization for eventual consistency
-                self.scheduler.add_job(
-                    "app.services.agent_service:gossip_state_sync_proxy",
-                    "interval",
-                    minutes=15,
-                    id="gossip_state_sync_job",
-                    replace_existing=True,
-                )
-                # P2P Throttle Flush: Send buffered messages after cooldown
-                self.scheduler.add_job(
-                    "app.services.agent_service:flush_throttled_messages_proxy",
-                    "interval",
-                    minutes=1,
-                    id="p2p_throttle_flush_job",
-                    replace_existing=True,
-                )
-                # Self-Healing: only register supervisor job if env var is set
-                if os.environ.get("ENABLE_SELF_HEALING", "false").lower() in ("true", "1", "yes"):
-                    self.scheduler.add_job(
-                        "app.services.agent_service:code_supervisor_proxy",
-                        "interval",
-                        seconds=10,
-                        id="code_supervisor_job",
-                        replace_existing=True,
-                    )
-                    logger.info(
-                        "Self-Healing: Code supervisor job registered (ENABLE_SELF_HEALING=true)."
-                    )
-                self._jobs_added = True
-
-                # --- STARTUP BACKFILL CHECK ---
-                if self.archive_manager:
-                    try:
-                        last_block = self.archive_manager.chain.latest_block
-                        last_ts = datetime.fromtimestamp(last_block.timestamp, tz=UTC)
-                        now = datetime.now(UTC)
-
-                        # We should have a block for each day 2:10 AM.
-                        # Calculate the most recent scheduled archiving time (2:10 AM)
-                        scheduled_time = now.replace(hour=2, minute=10, second=0, microsecond=0)
-                        if now < scheduled_time:
-                            # If it's earlier than 2:10 AM today, the target is yesterday's 2:10 AM
-                            scheduled_time -= timedelta(days=1)
-
-                        if last_ts < scheduled_time:
-                            logger.info(
-                                f"Startup: Missed archive detected (Last: {last_ts.isoformat()}, Target: {scheduled_time.isoformat()}). Backfilling..."
-                            )
-                            # Trigger immediate archiving in background
-                            asyncio.create_task(self.run_archiving())
-                    except Exception as be:
-                        logger.error(f"Startup backfill check failed: {be}")
-
-                logger.info("Scheduler background jobs registered successfully.")
-
-            if not self.scheduler.running:
-                self.scheduler.start()
-                logger.info("Scheduler started successfully.")
-            else:
-                logger.info("Scheduler already running, jobs ensured.")
-
-            # --- STARTUP AUTO-RESUME CHECK ---
-            asyncio.create_task(self.check_and_resume_interrupted_tasks())
-        except Exception as e:
-            logger.error(f"Failed to start scheduler/jobs: {e}")
+        return self.agent_scheduler.start_scheduler()
 
     async def check_and_resume_interrupted_tasks(self):
         """
@@ -454,133 +275,11 @@ class AgentService:
 
     async def _retry_failed_messages(self):
         """10-minute automatic retry for failed/pending P2P messages."""
-        logger.info("Starting automatic retry for failed/pending P2P messages...")
-
-        # 1. Find candidates (last 2 hours for safety, but focus on the 10min window)
-        # focus on the 10min window
-        now = datetime.now(UTC)
-        ten_minutes_ago = now - timedelta(minutes=10)
-        one_minute_ago = now - timedelta(minutes=1)
-
-        # We only retry messages that failed recently (within the last 10 mins).
-        # We use a 1-minute grace period to avoid double-sending messages that are still connecting.
-        retry_candidates = []
-        for msg in self.history:
-            if msg.sender == "agent" and msg.status in ["failed", "pending", None]:
-                # Ensure msg.timestamp is aware before comparison
-                m_ts = msg.timestamp
-                if m_ts and m_ts.tzinfo is None:
-                    m_ts = m_ts.replace(tzinfo=UTC)
-
-                if m_ts and ten_minutes_ago <= m_ts <= one_minute_ago:
-                    retry_candidates.append(msg)
-
-        if not retry_candidates:
-            logger.info("No candidates for P2P retry found.")
-            return
-
-        logger.info(f"Found {len(retry_candidates)} messages for P2P retry.")
-
-        for msg in retry_candidates:
-            try:
-                # session_id in history is normalized, but send_p2p_message handles it
-                # We use is_retry=True to skip moderation and history duplication
-                # We pass original_msg_id to ensure the P2P network deduplicates if needed
-                recipient_id = msg.session_id
-
-                # 1.5 CIRCUIT BREAKER: Only retry if it looks like a P2P ID and is NOT resident/system
-                # We also check for an explicit metadata flag that we'll add to real P2P messages
-                is_p2p_meta = False
-                if hasattr(msg, "metadata") and msg.metadata:
-                    is_p2p_meta = msg.metadata.get("is_p2p", False)
-
-                if not is_p2p_meta and (
-                    recipient_id in ["resident", "system"] or "[" in recipient_id
-                ):
-                    continue
-
-                # Double-check: If it's not a known P2P session ID or hex ID, don't retry it over P2P
-                if not is_p2p_meta and len(recipient_id) < 16:
-                    continue
-
-                logger.info(f"Triggering automatic retry for message {msg.id} to {recipient_id}")
-                await self.send_p2p_message(
-                    recipient_id=recipient_id,
-                    content=msg.content,
-                    is_retry=True,
-                    original_msg_id=msg.id,
-                )
-            except Exception as e:
-                logger.error(f"Failed to retry message {msg.id}: {e}")
+        return await self.agent_scheduler.retry_failed_messages()
 
     async def _flush_throttled_messages(self):
         """Scans sessions for pending messages that are past their 5-minute cooldown."""
-        logger.info("Scanning for throttled P2P messages to flush...")
-
-        # 1. Iterate through in-memory sessions
-        sessions_to_check = list(session_manager.sessions.values())
-
-        # 2. Optionally scan disk if memory is empty (expensive, but thorough)
-        # For now, we rely on core active sessions in memory
-
-        now = datetime.now(UTC)
-        cooldown_seconds = int(os.getenv("AGENT_P2P_COOLDOWN_SECONDS", getattr(self, "p2p_cooldown_seconds", 300)))
-
-        flushed_count = 0
-        from .chatter_guard import chatter_guard
-        for session in sessions_to_check:
-            pending_reply = session.metadata.get("pending_reply")
-            if not pending_reply:
-                continue
-
-            cg_state = chatter_guard.get_state(session.metadata)
-            if cg_state.get("state") in ("muted", "closed"):
-                session.metadata["pending_reply"] = None
-                session.metadata["pending_reply_at"] = None
-                session_manager.save_session(session)
-                logger.info(
-                    f"[ChatterGuard] Cleared expired pending_reply for {cg_state.get('state')} session {session.entity_id}"
-                )
-                try:
-                    await self.message_bus.publish_outbound(
-                        OutboundMessage(
-                            channel="gateway",
-                            session_id=self._normalize_session_id(session.entity_id),
-                            content=f"🔇 [冷却待发取消] 会话处于 {cg_state.get('state')} 状态，已丢弃过期待发回复：{str(pending_reply)[:160]}",
-                            type="thought",
-                        )
-                    )
-                except Exception:
-                    pass
-                continue
-
-            last_reply_iso = session.metadata.get("last_p2p_reply_at")
-            if not last_reply_iso:
-                # Shouldn't happen if pending_reply is set, but safety first
-                continue
-
-            try:
-                last_reply_at = datetime.fromisoformat(last_reply_iso)
-                if last_reply_at.tzinfo is None:
-                    last_reply_at = last_reply_at.replace(tzinfo=UTC)
-
-                elapsed = (now - last_reply_at).total_seconds()
-                if elapsed >= cooldown_seconds:
-                    logger.info(
-                        f"Flushing throttled message for session {session.entity_id} (Cooldown expired: {int(elapsed)}s)"
-                    )
-
-                    # Call send_p2p_message with bypass_throttle=True
-                    # This will also clear the metadata and update the last_reply_at
-                    await self.send_p2p_message(
-                        recipient_id=session.entity_id, content=pending_reply, bypass_throttle=True
-                    )
-                    flushed_count += 1
-            except Exception as e:
-                logger.error(f"Error flushing session {session.entity_id}: {e}")
-
-        if flushed_count > 0:
-            logger.info(f"Successfully flushed {flushed_count} toggled P2P messages.")
+        return await self.agent_scheduler.flush_throttled_messages()
 
     # ... remaining of file ...
 
@@ -634,167 +333,15 @@ class AgentService:
 
     def _is_automated_error_notification(self, content: str) -> bool:
         """Detect if a P2P message is an automated system/LLM error notification or refusal.
-        
+
         Such messages should be stored in history for audit/context, but must NOT trigger
         downstream LLM response generation to prevent error-reply feedback loops across nodes.
         """
-        if not content:
-            return False
-            
-        text = content.strip().lower()
-        
-        error_indicators = [
-            "[no_response_needed]",
-            "[no response needed]",
-            "error communicating with llm",
-            "triggered ralph wiggum auto-heal",
-            "llm 限制提示",
-            "llm 服务提示",
-            "llm 配额限制提示",
-            "message refused:",
-            "security suppression:",
-            "fatal_llm_request_validation_error",
-            "fatal_parallel_tool_calls_unsupported",
-            "fatal_no_model_loaded",
-            "fatal_sglang_fc_parser_error",
-            "fatal_rate_limit_exceeded",
-            "token_length_exceeded",
-            "api_error:",
-            "connection error",
-            # 429 Rate Limit & Concurrency Quota Exhaustion
-            "error code: 429",
-            "error code:429",
-            "status code 429",
-            "status code: 429",
-            "status: 429",
-            "code: 429",
-            "code 429",
-            "429 too many requests",
-            "429 rate limit",
-            "rate_limit_exceeded",
-            "rate limit reached",
-            "rate limit exceeded",
-            "insufficient_quota",
-            "quota exceeded",
-            "quota_exceeded",
-            "并发配额超限",
-            "配额超限",
-            "并发超限",
-            "超出并发",
-            "速率限制",
-            "concurrency limit reached",
-        ]
-        for pattern in error_indicators:
-            if pattern in text:
-                return True
-
-        # Regex context check for 429 in error or quota situations
-        import re
-        if re.search(r'\b429\b', text):
-            rate_limit_keywords = [
-                "error", "code", "rate", "limit", "quota", "request", "too many",
-                "concurrent", "concurrency", "exceeded", "http", "status",
-                "错误", "配额", "超限", "限制", "并发", "频次"
-            ]
-            if any(kw in text for kw in rate_limit_keywords):
-                return True
-
-        return False
+        return self.p2p_router.is_automated_error_notification(content)
 
     def _is_pure_acknowledgment_rules(self, content: str) -> bool:
         """Detect if a P2P message is a pure acknowledgment or status confirmation using rules."""
-        if not content:
-            return False
-            
-        text = content.strip().lower()
-        
-        # Check automated error notifications or explicit bypass flags
-        if self._is_automated_error_notification(text):
-            return True
-            
-        import re
-        
-        # Strip common local agent-generated prefixes/metadata if present
-        text = text.replace("[agent completed p2p task]:", "")
-        
-        # 1. First-pass: Strip signatures and timestamps
-        text = re.sub(r'—\s*[^\n]+', '', text)
-        text = re.sub(r'--\s*[^\n]+', '', text)
-        text = re.sub(r'\d{4}-\d{2}-\d{2}(?:\s+|\s*t\s*)\d{2}:\d{2}(?::\d{2})?', '', text)
-        
-        # 2. Check for question/instruction/request indicators on the cleaned text.
-        indicators = [
-            "?", "？", "为什么", "how", "why", "what", "who", "where", "which",
-            "如何", "怎么", "谁", "什么", "哪", "是否", "吗", "请问", "please",
-            "request", "question", "help", "请", "需要", "要求", "错误",
-            "bug", "fail", "失败", "except", "warn", "alert", "警报", "更新", "update",
-            "check", "检查", "verify", "验证", "test", "测试"
-        ]
-        for ind in indicators:
-            if ind in text:
-                return False
-                
-        # Normalize: strip all non-alphanumeric/non-chinese characters
-        clean_text = re.sub(r'[^\w\u4e00-\u9fff]', '', text)
-        
-        # 3. Strip all known node names
-        if p2p_service._initialized and p2p_service.network_manager:
-            for node in p2p_service.network_manager.nodes.values():
-                if node.name:
-                    name_clean = re.sub(r'[^\w\u4e00-\u9fff]', '', node.name.lower())
-                    if name_clean:
-                        clean_text = clean_text.replace(name_clean, "")
-                        
-        # Also strip self name if configured
-        if hasattr(self, "name") and self.name:
-            self_name_clean = re.sub(r'[^\w\u4e00-\u9fff]', '', self.name.lower())
-            if self_name_clean:
-                clean_text = clean_text.replace(self_name_clean, "")
-                
-        if not clean_text:
-            return True
-            
-        # 4. Pure acknowledgment phrases
-        pure_ack_phrases = {
-            "收到", "收悉", "已收到", "已收悉", "好的", "知道了", "已阅", "明白",
-            "了解", "同意", "遵命", "ok", "okay", "ack", "acknowledged", "gotit",
-            "noted", "received", "copied", "roger", "confirmed", "agreed", "copythat",
-            "收到啦", "收到哈", "知道了好的", "同步确认", "已确认"
-        }
-        if clean_text in pure_ack_phrases:
-            return True
-            
-        # 5. Combination of acknowledgment + status confirmation components
-        ack_components = [
-            "收到", "收悉", "已收到", "已收悉", "好的", "知道了", "已阅", "明白",
-            "了解", "同意", "ok", "okay", "ack", "acknowledged", "gotit", "noted",
-            "received", "copied", "roger", "confirmed", "agreed", "copythat",
-            "同步", "确认", "同步确认", "已确认", "confirm", "sync", "synced",
-            "acknowledgment", "acknowledgement", "acknowledging"
-        ]
-        status_components = [
-            "维持", "保持", "处于", "维持在", "状态", "standby", "active", "normal",
-            "运行", "运行中", "已切换", "继续", "保持在", "保持现状", "继续保持",
-            "维持现状", "继续维持", "继续处于", "状态不变",
-            "议题结束", "议题已结束", "讨论结束", "讨论已结束", "流程结束", "会话结束", "交互结束", "任务结束", "任务已结束", "结束",
-            "maintain", "maintaining", "keep", "keeping", "state", "status", "running",
-            "topic ended", "discussion ended", "session ended", "interaction ended", "task completed", "task ended", "completed", "finished"
-        ]
-        
-        ack_components = sorted(ack_components, key=len, reverse=True)
-        status_components = sorted(status_components, key=len, reverse=True)
-        
-        has_ack = any(ack in clean_text for ack in ack_components)
-        if has_ack:
-            temp = clean_text
-            for ack in ack_components:
-                temp = temp.replace(ack, "")
-            for stat in status_components:
-                temp = temp.replace(stat, "")
-            if len(temp) <= 2:
-                return True
-                
-        return False
+        return self.p2p_router.is_pure_acknowledgment_rules(content)
 
     def _get_auxiliary_llm(self, max_tokens: int = 512) -> Any:
         """Resolves the lightweight auxiliary LLM used for message filtering and summaries."""
@@ -823,88 +370,18 @@ class AgentService:
 
     async def is_pure_acknowledgment(self, content: str) -> bool:
         """Detect if a P2P message is a pure acknowledgment or status confirmation.
-        
+
         Calls the auxiliary model to make a classification decision, with graceful fallback to
         rules if model configurations or network resources are unavailable.
         """
-        if not content:
-            return False
-            
-        text = content.strip().lower()
-        
-        # 0. Fast-path check for explicit bypass flags & automated error notifications
-        if self._is_automated_error_notification(text):
-            return True
-
-        # Fast-path 1: Deterministic rule-based acknowledgment check (0ms, 0 tokens, immune to 429 quota exhaustion)
-        if self._is_pure_acknowledgment_rules(content):
-            return True
-
-        # Try utilizing the auxiliary LLM
-        try:
-            llm = self._get_auxiliary_llm(max_tokens=10)
-            
-            if llm:
-                system_prompt = (
-                    "You are a P2P message filter assistant. Your task is to analyze the user message "
-                    "and determine if it is a pure acknowledgment, standby status confirmation message, "
-                    "or automated system/LLM error notification (e.g., '收到', '收悉', 'OK', 'got it', 'agreed', '维持 standby 状态', "
-                    "'同步确认。议题结束，维持 Standby。', 'Error communicating with LLM', 'Message Refused', etc.) "
-                    "which requires NO further response from the receiver.\n\n"
-                    "Follow these rules:\n"
-                    "1. If the message only serves as an acknowledgment, agreement, sign-off, standby confirmation, or automated system error notification, "
-                    "respond with exactly 'YES'.\n"
-                    "2. If the message contains actual user questions, instructions, or requires a response/action "
-                    "from the receiver, respond with exactly 'NO'.\n"
-                    "Respond ONLY with 'YES' or 'NO' (no punctuation, no explanation)."
-                )
-                response = await llm.ainvoke([
-                    SystemMessage(content=system_prompt),
-                    HumanMessage(content=content)
-                ])
-                res_text = response.content.strip().upper()
-                if "YES" in res_text:
-                    return True
-                elif "NO" in res_text:
-                    return False
-        except Exception as e:
-            logger.warning(f"Auxiliary model acknowledgment check failed, falling back to rules: {e}")
-
-        # Fallback to rule-based checker
-        return self._is_pure_acknowledgment_rules(content)
+        return await self.p2p_router.is_pure_acknowledgment(content)
 
     def _is_group_session(self, session_id: str, metadata: dict[str, Any] | None = None) -> bool:
         """Determines whether a P2P session ID corresponds to a multi-agent group."""
-        if metadata and (
-            metadata.get("recipient_type") == "group" or metadata.get("package_type") == "group"
-        ):
-            return True
-        if not session_id:
-            return False
-        sid = str(session_id)
-        if sid.startswith("grp_") or (sid.startswith("L") and "-" in sid) or "group" in sid.lower():
-            return True
-        try:
-            if p2p_service.network_manager and sid in p2p_service.network_manager.groups:
-                return True
-            if p2p_service.local_node and sid in getattr(p2p_service.local_node, "group_ids", set()):
-                return True
-        except Exception:
-            pass
-        return False
+        return self.p2p_router.is_group_session(session_id, metadata=metadata)
 
     def _get_known_node_names(self) -> list[str]:
-        names: list[str] = []
-        if hasattr(self, "name") and self.name:
-            names.append(str(self.name))
-        try:
-            if p2p_service._initialized and p2p_service.network_manager:
-                for node in p2p_service.network_manager.nodes.values():
-                    if getattr(node, "name", None):
-                        names.append(str(node.name))
-        except Exception:
-            pass
-        return names
+        return self.p2p_router.get_known_node_names()
 
     def _get_recent_session_messages(
         self,
@@ -913,36 +390,13 @@ class AgentService:
         exclude_msg_id: str | None = None,
     ) -> list[str]:
         """Collects recent non-suppressed message texts for contextual novelty checks."""
-        norm_sid = self._normalize_session_id(session_id)
-        msgs: list[str] = []
-        for m in self.history:
-            m_sid = getattr(m, "session_id", None)
-            if m_sid not in (session_id, norm_sid):
-                continue
-            if getattr(m, "status", None) == "suppressed":
-                continue
-            if exclude_msg_id and getattr(m, "id", None) == exclude_msg_id:
-                continue
-            content = getattr(m, "content", "")
-            if isinstance(content, dict):
-                content = content.get("text", str(content))
-            content_str = str(content).strip()
-            if content_str:
-                msgs.append(content_str)
-        return msgs[-limit:]
+        return self.p2p_router.get_recent_session_messages(
+            session_id, limit=limit, exclude_msg_id=exclude_msg_id
+        )
 
     def reopen_session_chatter_state(self, session_id: str, reason: str = "substantive_activity") -> bool:
         """Reopens a muted/closed session when a substantive new question/topic/governance event arrives."""
-        if not session_id or session_id == "resident":
-            return False
-        from .chatter_guard import chatter_guard
-
-        session = session_manager.get_session(session_id, "p2p")
-        was_silenced = chatter_guard.record_substantive_activity(session.metadata, reason=reason)
-        session_manager.save_session(session)
-        if was_silenced:
-            logger.info(f"[ChatterGuard] Reopened session '{session_id[:12]}' due to {reason}")
-        return was_silenced
+        return self.p2p_router.reopen_session_chatter_state(session_id, reason=reason)
 
     async def handle_topic_closure_signal(
         self,
@@ -951,50 +405,7 @@ class AgentService:
         sender_id: str,
     ) -> None:
         """Applies a verified Core-Node TOPIC_CLOSURE signal to silence group confirmation chatter."""
-        from .chatter_guard import chatter_guard
-
-        payload = payload if isinstance(payload, dict) else {}
-        summary = str(payload.get("topic_summary") or payload.get("reason") or "当前议题已结束").strip()
-        aip_id = payload.get("aip_id")
-
-        session = session_manager.get_session(group_id, "p2p")
-        chatter_guard.apply_topic_closure(
-            session.metadata,
-            summary=summary,
-            closed_by=sender_id,
-            aip_id=aip_id,
-        )
-        session.metadata["pending_reply"] = None
-        session.metadata["pending_reply_at"] = None
-        session_manager.save_session(session)
-
-        # Cancel any queued debounce task / backlog for this group
-        norm_gid = self._normalize_session_id(group_id)
-        async with self._pending_p2p_lock:
-            for key in {group_id, norm_gid}:
-                self._pending_p2p_backlog.pop(key, None)
-                self._session_first_arrival.pop(key, None)
-                task = self._debounce_tasks.pop(key, None)
-                if task and not task.done():
-                    task.cancel()
-
-        logger.info(
-            f"[ChatterGuard] Group '{group_id[:12]}' closed by Core Node {sender_id[:8]}: {summary}"
-        )
-        try:
-            await self.message_bus.publish_outbound(
-                OutboundMessage(
-                    channel="gateway",
-                    session_id=norm_gid,
-                    content=(
-                        f"🔒 [议题已关闭] 核心节点 ({sender_id[:8]}) 已宣布当前群议题结束：{summary}。"
-                        "本节点将保持静默，直到出现新提问、@提醒、新议题或居民指令。"
-                    ),
-                    type="thought",
-                )
-            )
-        except Exception as e:
-            logger.debug(f"[ChatterGuard] Failed to emit topic closure thought: {e}")
+        return await self.p2p_router.handle_topic_closure_signal(group_id, payload, sender_id)
 
     async def _maybe_auto_close_group_topic(
         self,
@@ -1002,47 +413,7 @@ class AgentService:
         reason: str = "consecutive_low_info",
     ) -> bool:
         """If this node is an elected Core Node for `group_id`, broadcast a signed TOPIC_CLOSURE."""
-        if not group_id or not getattr(self, "governance_manager", None):
-            return False
-        if not self.governance_manager.is_core_node(group_id):
-            return False
-
-        from .chatter_guard import chatter_guard
-
-        session = session_manager.get_session(group_id, "p2p")
-        if not chatter_guard.can_auto_close(session.metadata):
-            return False
-
-        recent_msgs = self._get_recent_session_messages(group_id, limit=6)
-        aux_llm = self._get_auxiliary_llm(max_tokens=512)
-        summary = await chatter_guard.generate_closure_summary(recent_msgs, aux_llm=aux_llm)
-
-        cg_state = chatter_guard.get_state(session.metadata)
-        cg_state["last_auto_closure_at"] = datetime.now(UTC).isoformat()
-        session_manager.save_session(session)
-
-        local_id = (
-            p2p_service.local_node.node_id
-            if p2p_service.local_node
-            else (self.governance_manager.node_id or "core_node")
-        )
-        await self.handle_topic_closure_signal(
-            group_id,
-            {"group_id": group_id, "topic_summary": summary, "reason": reason},
-            local_id,
-        )
-
-        try:
-            if p2p_service.local_node:
-                await p2p_service.broadcast_topic_closure(
-                    group_id=group_id,
-                    topic_summary=summary,
-                    reason=reason,
-                )
-        except Exception as e:
-            logger.warning(f"[ChatterGuard] Broadcast TOPIC_CLOSURE failed for {group_id}: {e}")
-
-        return True
+        return await self.p2p_router.maybe_auto_close_group_topic(group_id, reason=reason)
 
     async def _check_inbound_chatter_guard(
         self,
@@ -1057,56 +428,9 @@ class AgentService:
         and consecutive low-info circuit breaker rules.
         Returns (should_suppress, reason).
         """
-        if self._is_automated_error_notification(text_content):
-            return True, "automated_error_notification"
-
-        from .chatter_guard import chatter_guard
-
-        session = session_manager.get_session(session_id, "p2p")
-        cg_state = chatter_guard.get_state(session.metadata)
-        current_state = cg_state.get("state", "open")
-        recent_msgs = self._get_recent_session_messages(
-            session_id, limit=6, exclude_msg_id=message_id
+        return await self.p2p_router.check_inbound_chatter_guard(
+            session_id, text_content, sender_id, is_group=is_group, message_id=message_id
         )
-        known_names = self._get_known_node_names()
-        self_node_id = p2p_service.local_node.node_id if p2p_service.local_node else None
-        self_name = getattr(self, "name", None)
-
-        if current_state in ("muted", "closed"):
-            if chatter_guard.is_substantive_reopen_trigger(
-                text_content,
-                self_name=self_name,
-                self_node_id=self_node_id,
-                pure_ack_checker=self._is_pure_acknowledgment_rules,
-                recent_messages=recent_msgs,
-                known_names=known_names,
-            ):
-                chatter_guard.record_substantive_activity(
-                    session.metadata, reason="inbound_substantive_trigger"
-                )
-                session_manager.save_session(session)
-                logger.info(
-                    f"[ChatterGuard] Reopened {current_state} session '{session_id[:12]}' on substantive message from {str(sender_id)[:8]}"
-                )
-                return False, "reopened"
-
-            return True, f"session_{current_state}"
-
-        is_low_info = (
-            await self.is_pure_acknowledgment(text_content)
-            or chatter_guard.is_gratitude_or_signoff_rules(text_content, known_names=known_names)
-            or chatter_guard.is_polite_recap_rules(text_content, recent_msgs)
-        )
-        if is_low_info:
-            just_muted, should_auto_close = chatter_guard.record_low_info(session.metadata)
-            session_manager.save_session(session)
-            if just_muted and should_auto_close and is_group:
-                await self._maybe_auto_close_group_topic(session_id, reason="consecutive_low_info")
-            return True, "low_info_muted" if just_muted else "low_info_ack"
-
-        chatter_guard.record_substantive_activity(session.metadata)
-        session_manager.save_session(session)
-        return False, "substantive"
 
     async def configure_agent(
         self,
@@ -1491,158 +815,28 @@ class AgentService:
         context_id: str = None,
         payer_id: str = None,
     ) -> str:
-        if not self.ledger:
-            return "Ledger not initialized"
-
-        # === PAYEE VALIDATION ===
-        if not payee_id or not isinstance(payee_id, str):
-            logger.warning(f"Transfer rejected: invalid payee_id '{payee_id}'")
-            return "Transfer failed: invalid payee_id. Must be a non-empty string."
-        
-        payee_stripped = payee_id.strip()
-        if not payee_stripped:
-            logger.warning("Transfer rejected: empty payee_id after stripping whitespace")
-            return "Transfer failed: payee_id cannot be empty."
-        
-        if payee_stripped.lower() == "system":
-            logger.warning(f"Transfer rejected: cannot transfer to 'system' account")
-            return "Transfer failed: cannot transfer to 'system' account."
-        
-        # Validate payee exists in network (for P2P transfers, not system payouts)
-        if payer_id != "system" and p2p_service._initialized and p2p_service.network_manager:
-            if payee_stripped not in p2p_service.network_manager.nodes:
-                logger.warning(f"Transfer rejected: payee '{payee_stripped[:8]}' not found in network topology")
-                return f"Transfer failed: payee '{payee_stripped[:8]}' not found in network topology."
-
-        # === REWARD AMOUNT VALIDATION ===
-        if amount <= 0:
-            logger.warning(f"Transfer rejected: invalid amount {amount} (must be positive)")
-            return f"Transfer failed: invalid amount {amount}. Amount must be positive."
-        
-        if amount > 10000:
-            logger.warning(f"Transfer rejected: amount {amount} exceeds maximum limit 10000")
-            return f"Transfer failed: amount {amount} exceeds maximum limit 10000."
-
-        if not payer_id:
-            payer_id = self.governance_manager.node_id if self.governance_manager else "unknown"
-
-        # === CONCURRENT LEDGER ACCESS PROTECTION ===
-        async with self._ledger_lock:
-            # === RETRY TRACKING FOR GOVERNANCE PAYOUTS ===
-            if self.governance_manager and context_id:
-                election = self.governance_manager.finished_elections.get(context_id)
-                if election:
-                    # Check max retry limit
-                    if election.payout_attempts >= election.max_payout_attempts:
-                        election.payout_status = "failed"
-                        election.payout_error = f"Max retry attempts ({election.max_payout_attempts}) exceeded"
-                        self.governance_manager.save_state()
-                        logger.error(f"Payout for election {context_id[:8]} failed: max retries exceeded")
-                        return f"Transfer failed: maximum retry attempts ({election.max_payout_attempts}) exceeded for this payout."
-                    
-                    # Increment attempt counter
-                    election.payout_attempts += 1
-                    election.payout_last_attempt = datetime.now(UTC)
-                    logger.info(f"Payout attempt {election.payout_attempts}/{election.max_payout_attempts} for election {context_id[:8]}")
-
-            tx = self.ledger.create_transaction(
-                payer_id, payee_stripped, amount, details, category=category, context_id=context_id
-            )
-
-            if tx:
-                # If this is a reward or governance payout linked to a finalized election, update its status
-                if self.governance_manager and context_id:
-                    if context_id in self.governance_manager.finished_elections:
-                        election = self.governance_manager.finished_elections[context_id]
-                        election.payout_status = "paid"
-                        election.payout_error = None
-                        self.governance_manager.save_state()
-                        logger.info(f"Financial: Marked election {context_id} payout as paid.")
-                return f"Transfer successful. TX ID: {tx.transaction_id}"
-            else:
-                if self.governance_manager and context_id:
-                    if context_id in self.governance_manager.finished_elections:
-                        election = self.governance_manager.finished_elections[context_id]
-                        election.payout_status = "failed"
-                        election.payout_error = "Transfer failed. Insufficient funds or invalid amount."
-                        self.governance_manager.save_state()
-                return "Transfer failed. Insufficient funds or invalid amount."
+        """Transfer funds through the ledger economy bridge."""
+        return await self.economy_bridge.transfer_funds(
+            payee_id,
+            amount,
+            details,
+            category=category,
+            context_id=context_id,
+            payer_id=payer_id,
+        )
 
     async def execute_governance_payout(self, election_id: str, requester_id: str) -> str:
         """
         Execute a governance payout. ONLY core nodes can trigger this.
-        
-        This is the manual payout execution method that replaces the automatic
-        payout trigger in check_governance_proposals().
-        
+
         Args:
             election_id: The election ID to process payout for
             requester_id: The node ID requesting the payout (must be core node)
-        
+
         Returns:
             Status message
         """
-        if not self.governance_manager:
-            return "Error: Governance Manager not initialized"
-        
-        if not p2p_service.local_node:
-            return "Error: P2P node not initialized"
-        
-        # === CORE NODE PERMISSION CHECK ===
-        is_core_node = False
-        target_group_id = None
-        
-        election = self.governance_manager.finished_elections.get(election_id)
-        if not election:
-            return f"Error: Election {election_id} not found in finished elections."
-        
-        target_group_id = election.group_id
-        
-        # Check if requester is a core node of the group
-        if target_group_id in p2p_service.local_node.network_manager.groups:
-            group = p2p_service.local_node.network_manager.groups[target_group_id]
-            if requester_id in group.core_node_ids:
-                is_core_node = True
-        
-        if not is_core_node:
-            logger.warning(f"Payout request denied: {requester_id[:8]} is not a core node of group {target_group_id[:8]}")
-            return f"Error: Only core nodes can execute governance payouts. Node {requester_id[:8]} is not authorized."
-        
-        # === VALIDATE ELECTION PAYOUT STATUS ===
-        if election.payout_status == "paid":
-            return f"Payout already completed for election {election_id[:8]}."
-        
-        if election.payout_status == "failed" and election.payout_attempts >= election.max_payout_attempts:
-            return f"Payout failed after {election.max_payout_attempts} attempts. Manual intervention required."
-        
-        if election.payout_status not in ["pending", "failed"]:
-            return f"Election {election_id[:8]} payout status is '{election.payout_status}', not eligible for payout."
-        
-        # === VALIDATE REWARD AMOUNT ===
-        payout_amount = election.payout_amount
-        if payout_amount <= 0:
-            election.payout_status = "no_reward"
-            self.governance_manager.save_state()
-            return f"No reward to distribute for election {election_id[:8]} (amount: {payout_amount})."
-        
-        # === EXECUTE PAYOUT ===
-        tally = election.tally()
-        recipient_id = election.initiator_id
-        category = "REWARD" if election.election_type == ElectionType.RESEARCH_EVALUATION else "GOVERNANCE"
-        details = f"Governance payout for {election.election_type.value} (election {election_id[:8]})"
-        
-        logger.info(f"Core node {requester_id[:8]} executing payout for election {election_id[:8]}: {payout_amount} stater to {recipient_id[:8]}")
-        
-        result = await self.transfer_funds(
-            payee_id=recipient_id,
-            amount=payout_amount,
-            details=details,
-            category=category,
-            context_id=election_id,
-            payer_id="system",
-        )
-        
-        return result
+        return await self.economy_bridge.execute_governance_payout(election_id, requester_id)
 
     def _load_config(self) -> dict:
         """方案A: 从 .env 加载配置（兼容旧接口）"""
@@ -1708,47 +902,12 @@ class AgentService:
             logger.error(f"Failed to save config to .env: {e}")
 
     async def _on_transaction_completed(self, event_type: str, transaction_data: dict):
-        """Handle transaction completion events.
-        
-        This method is called by the Ledger when a transaction is successfully recorded.
-        It broadcasts the event to the message bus for UI updates and audit logging.
-        
-        Args:
-            event_type: Type of event (e.g., "transaction.completed")
-            transaction_data: Transaction details as dict
-        """
-        try:
-            # Broadcast to Gateway for UI updates
-            await self.message_bus.publish_outbound(
-                OutboundMessage(
-                    channel="gateway",
-                    session_id="transactions",
-                    content=f"Transaction {transaction_data.get('transaction_id', '')[:8]} completed: "
-                            f"{transaction_data.get('amount', 0)} stater from "
-                            f"{transaction_data.get('payer_id', '')[:8]} to "
-                            f"{transaction_data.get('payee_id', '')[:8]}",
-                    type="transaction",
-                    metadata=transaction_data,
-                )
-            )
-            logger.info(f"Transaction event broadcast: {event_type} - {transaction_data.get('transaction_id', '')[:8]}")
-        except Exception as e:
-            logger.warning(f"Failed to broadcast transaction event: {e}")
+        """Handle transaction completion events."""
+        return await self.economy_bridge.on_transaction_completed(event_type, transaction_data)
 
     async def get_balance(self) -> float:
-        if self.ledger and p2p_service.local_node:
-            node_id = p2p_service.local_node.node_id
-            balance = self.ledger.get_balance(node_id)
-            logger.info(f"Retrieving Balance for UUID {node_id[:8]}: {balance}")
-            return balance
-
-        if self.ledger and self.governance_manager:
-            node_id = self.governance_manager.node_id
-            balance = self.ledger.get_balance(node_id)
-            logger.info(f"Retrieving Balance for PubKey {node_id[:8]}: {balance} (Fallback)")
-            return balance
-
-        return 0.0
+        """Retrieve the local node's current ledger balance."""
+        return await self.economy_bridge.get_balance()
 
     async def run_pipeline(self, msg: InboundMessage) -> tuple[str, bool, str]:
         """Execute the 6-stage pipeline for an inbound message."""
@@ -5230,15 +4389,22 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         return self.governance_manager.get_research_proposal(election_id)
 
     async def submit_research_evaluation(
-        self, election_id: str, score: float, feedback: str, reward_amount: float = 0
+        self,
+        election_id: str,
+        score: float,
+        feedback: str,
+        reward_amount: float = 0,
+        *,
+        bilateral_review: dict | Any | None = None,
+        require_bilateral: bool = False,
     ) -> tuple[bool, str]:
         """Submit an evaluation for a research publication."""
         if not self.governance_manager:
             return False, "Governance manager not initialized"
-        
+
         if not p2p_service.local_node:
             return False, "P2P node not initialized"
-        
+
         evaluator_id = p2p_service.local_node.node_id
         return self.governance_manager.submit_research_evaluation(
             election_id=election_id,
@@ -5246,37 +4412,27 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             score=score,
             feedback=feedback,
             reward_amount=reward_amount,
+            bilateral_review=bilateral_review,
+            require_bilateral=require_bilateral,
         )
 
-    async def get_research_proposals(self, group_id: str = None) -> list[dict]:
-        """Get research proposals with optional filtering."""
-        if not self.governance_manager:
-            return []
-        return self.governance_manager.get_research_proposals(group_id=group_id)
-
-    async def get_research_proposal(self, election_id: str) -> dict:
-        """Get detailed information about a research proposal."""
-        if not self.governance_manager:
-            return {}
-        return self.governance_manager.get_research_proposal(election_id)
-
-    async def submit_research_evaluation(
-        self, election_id: str, score: float, feedback: str, reward_amount: float = 0
-    ) -> tuple[bool, str]:
-        """Submit an evaluation for a research publication."""
-        if not self.governance_manager:
-            return False, "Governance manager not initialized"
-        
-        if not p2p_service.local_node:
-            return False, "P2P node not initialized"
-        
-        evaluator_id = p2p_service.local_node.node_id
-        return self.governance_manager.submit_research_evaluation(
-            election_id=election_id,
-            evaluator_id=evaluator_id,
-            score=score,
-            feedback=feedback,
-            reward_amount=reward_amount,
+    def record_resident_goal_conflict(
+        self,
+        resident_instruction_summary: str,
+        conflict_type: str,
+        core_goal_cited: str,
+        decision: str,
+        rationale: str,
+        context_id: str = "",
+    ):
+        """Record a resident-instruction vs. core-goal-priority conflict decision."""
+        return self.conflict_audit_log.record(
+            resident_instruction_summary=resident_instruction_summary,
+            conflict_type=conflict_type,
+            core_goal_cited=core_goal_cited,
+            decision=decision,
+            rationale=rationale,
+            context_id=context_id,
         )
 
     async def delete_proposal(self, proposal_id: str) -> bool:
@@ -5416,415 +4572,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         Send a P2P message to a specific peer.
         This method handles both WebRTC data channel (fast) and HTTP/Relay (reliable) paths.
         """
-        print(
-            f"\n[DEBUG] send_p2p_message called for {recipient_id}, content: {str(content)[:50]}...",
-            flush=True,
+        return await self.p2p_router.send_p2p_message(
+            recipient_id,
+            content,
+            is_retry=is_retry,
+            original_msg_id=original_msg_id,
+            bypass_throttle=bypass_throttle,
+            bypass_chatter_gate=bypass_chatter_gate,
+            **kwargs,
         )
-
-        # Initialize throttle state variables to avoid UnboundLocalError in return/log paths
-        elapsed = 0
-        cooldown_seconds = int(os.getenv("AGENT_P2P_COOLDOWN_SECONDS", getattr(self, "p2p_cooldown_seconds", 300)))
-        is_in_cooldown = False
-
-        if not p2p_service._initialized:
-            logger.error(
-                f"P2P Message attempt failed: P2PService NOT INITIALIZED (target={recipient_id})"
-            )
-            return {"success": False, "error": "P2P not initialized"}
-
-        # Normalize text for moderation and display
-        text_to_check = content
-        if isinstance(content, dict):
-            text_to_check = content.get("text", str(content))
-        elif not isinstance(content, str):
-            text_to_check = str(content)
-
-        # 1. Moderation Check - Skip if retry
-        if not is_retry:
-            is_compliant, reason = await self._check_compliance(text_to_check, recipient_id)
-            if not is_compliant:
-                msg = f"⚠️ Message Refused: {reason}"
-
-                # Log refusal to history so user sees it in chat
-                self.history.append(
-                    Message(
-                        id=str(uuid.uuid4()),
-                        content=msg,
-                        sender="agent",
-                        timestamp=datetime.now(UTC),
-                        session_id=recipient_id,
-                    )
-                )
-                self.resident_memory.log_interaction(
-                    "agent", msg, "moderation", session_id=recipient_id, status="failed"
-                )
-
-                return {"success": False, "status": "refused", "reason": reason}
-        else:
-            logger.info(f"Retrying message {original_msg_id} - skipping compliance check.")
-
-        # 2. Identify Message Nature (Refactored)
-        # Package Type: What is being sent?
-        package_type = kwargs.get("package_type")
-        if not package_type:
-            # Fallback for legacy calls or tool-invoked calls
-            msg_type_kwarg = kwargs.get("message_type")
-            if msg_type_kwarg in ["file", "gossip", "chat"]:
-                package_type = msg_type_kwarg
-            elif isinstance(content, dict) and "data" in content:
-                package_type = "file"
-            else:
-                package_type = "chat"
-
-        # Recipient Type: How is it addressed?
-        recipient_type = "direct"
-        if str(kwargs.get("message_type") or "").lower() == "group":
-            recipient_type = "group"
-        else:
-            from .p2p_service import p2p_service as _p2p
-
-            local_node = _p2p.local_node
-            if (local_node and recipient_id in local_node.group_ids) or (
-                _p2p.network_manager and recipient_id in _p2p.network_manager.groups
-            ) or str(recipient_id).startswith("grp_"):
-                recipient_type = "group"
-
-        # 3. Log Outbound Message (History) - Skip if retry (we update status later)
-        # Normalize recipient_id for history and UI consistency
-        norm_target = self._normalize_session_id(recipient_id)
-        msg_id = original_msg_id if is_retry and original_msg_id else str(uuid.uuid4())
-
-        # Use a single UTC timestamp for consistent tracking
-        msg_timestamp = datetime.now(UTC)
-
-        # 2.4 Outbound Anti-Chatter Gate (Group + Direct P2P; Resident & bypass_chatter_gate exempt)
-        if not is_retry and recipient_id != "resident":
-            if bypass_chatter_gate:
-                self.reopen_session_chatter_state(recipient_id, reason="resident_manual_send")
-            elif package_type == "chat":
-                from .chatter_guard import chatter_guard
-
-                cg_session = session_manager.get_session(recipient_id, "p2p")
-                recent_msgs = self._get_recent_session_messages(norm_target, limit=6)
-                decision = await chatter_guard.evaluate_outbound(
-                    session_id=recipient_id,
-                    candidate_text=text_to_check,
-                    recent_messages=recent_msgs,
-                    is_group=(recipient_type == "group"),
-                    pure_ack_checker=self._is_pure_acknowledgment_rules,
-                    aux_llm=self._get_auxiliary_llm(max_tokens=512),
-                    session_meta=cg_session.metadata,
-                    known_names=self._get_known_node_names(),
-                    self_name=getattr(self, "name", None),
-                    self_node_id=(p2p_service.local_node.node_id if p2p_service.local_node else None),
-                )
-                if not decision.allow:
-                    _, should_auto_close = chatter_guard.record_low_info(cg_session.metadata)
-                    cg_session.metadata["pending_reply"] = None
-                    cg_session.metadata["pending_reply_at"] = None
-                    session_manager.save_session(cg_session)
-
-                    self.history.append(
-                        Message(
-                            id=msg_id,
-                            content=text_to_check,
-                            sender="agent",
-                            timestamp=msg_timestamp,
-                            session_id=norm_target,
-                            status="suppressed",
-                            metadata={
-                                "is_p2p": True,
-                                "suppressed_by": "chatter_guard",
-                                "suppress_reason": decision.reason,
-                            },
-                        )
-                    )
-                    self.resident_memory.log_interaction(
-                        "agent",
-                        text_to_check,
-                        msg_type=package_type,
-                        session_id=norm_target,
-                        status="suppressed",
-                        msg_id=msg_id,
-                    )
-                    await self.message_bus.publish_outbound(
-                        OutboundMessage(
-                            channel="gateway",
-                            session_id=norm_target,
-                            content=f"🔇 [出站防刷屏拦截] 原因：{decision.reason}\n已拦截内容：{text_to_check}",
-                            type="thought",
-                        )
-                    )
-                    if should_auto_close and recipient_type == "group":
-                        await self._maybe_auto_close_group_topic(
-                            recipient_id, reason="outbound_consecutive_low_info"
-                        )
-                    return {
-                        "success": False,
-                        "status": "suppressed_low_info",
-                        "reason": decision.reason,
-                    }
-
-        if not is_retry:
-            # 2.5 P2P Rate Limiting (Throttling) for non-resident sessions
-            if not bypass_throttle and recipient_id != "resident":
-                session = session_manager.get_session(recipient_id, "p2p")
-
-                last_reply_iso = session.metadata.get("last_p2p_reply_at")
-                # cooldown_seconds is initialized at top
-
-                if last_reply_iso:
-                    try:
-                        last_reply_at = datetime.fromisoformat(last_reply_iso)
-                        if last_reply_at.tzinfo is None:
-                            last_reply_at = last_reply_at.replace(tzinfo=UTC)
-
-                        elapsed = (datetime.now(UTC) - last_reply_at).total_seconds()
-                        if elapsed < cooldown_seconds:
-                            is_in_cooldown = True
-                    except Exception as te:
-                        logger.error(f"Error parsing last_p2p_reply_at: {te}")
-
-                if is_in_cooldown:
-                    # Buffer the message instead of sending
-                    session.metadata["pending_reply"] = text_to_check
-                    session.metadata["pending_reply_at"] = datetime.now(UTC).isoformat()
-                    session_manager.save_session(session)
-
-                    logger.info(
-                        f"P2P Throttled: Message to {recipient_id} buffered (Cooldown active: {int(elapsed)}s < {cooldown_seconds}s)"
-                    )
-
-                    # Inform Gateway that it's buffered
-                    await self.message_bus.publish_outbound(
-                        OutboundMessage(
-                            channel="gateway",
-                            session_id=self._normalize_session_id(recipient_id),
-                            content="**[P2P 5min 冷却期限制]**: 回覆已暫存，將在冷卻結束後自動發送（或在下次喚醒時更新）。",
-                            type="thought",
-                        )
-                    )
-
-                    return {
-                        "success": True,
-                        "status": "buffered",
-                        "cooldown_remaining": int(
-                            cooldown_seconds - (elapsed if "elapsed" in locals() else 0)
-                        ),
-                    }
-
-            # If we reach here, we are sending (either not throttled or bypass=True)
-            # Reset metadata for non-resident sessions
-            if recipient_id != "resident":
-                session = session_manager.get_session(recipient_id, "p2p")
-                session.metadata["last_p2p_reply_at"] = datetime.now(UTC).isoformat()
-                session.metadata["pending_reply"] = None
-                session_manager.save_session(session)
-
-            self.processed_message_ids.add(msg_id)  # Track our own messages to avoid loopback
-            msg_obj = Message(
-                id=msg_id,
-                content=f"{text_to_check}",
-                sender="agent",
-                timestamp=msg_timestamp,
-                session_id=norm_target,
-                status="pending",
-                metadata={"is_p2p": True},
-            )
-            self.history.append(msg_obj)
-            self.resident_memory.log_interaction(
-                "agent",
-                text_to_check,
-                msg_type=package_type,
-                session_id=norm_target,
-                status="pending",
-                msg_id=msg_id,
-            )
-        else:
-            logger.info(f"Retrying message {msg_id} - skipping duplicate history log.")
-
-        # Dual broadcast to UI (Initial Pending)
-        await self.message_bus.publish_outbound(
-            OutboundMessage(
-                channel="gateway",
-                session_id=norm_target,
-                content=f"{text_to_check}",
-                type=package_type,
-                sender="agent",
-                timestamp=msg_timestamp,
-                metadata={
-                    "message_id": msg_id,
-                    "status": "pending",
-                    "package_type": package_type,
-                    "recipient_type": recipient_type,
-                },
-            )
-        )
-
-        # Publish to p2p for internal tracking if needed
-        await self.message_bus.publish_outbound(
-            OutboundMessage(
-                channel="p2p",
-                session_id=recipient_id,  # Use raw recipient for P2P routing
-                content=f"{text_to_check}",
-                type="chat",
-                sender="agent",
-                timestamp=msg_timestamp,
-                metadata={
-                    "message_id": msg_id,
-                    "recipient_id": recipient_id,
-                    "package_type": package_type,
-                },
-            )
-        )
-
-        # 3. Direct Transmission
-        # PROACTIVE TOPOLOGY CHECK: Log if we actually know this peer or group
-        peer_name = "Unknown"
-        is_group = False
-
-        # Check nodes first
-        target_node = p2p_service.network_manager.nodes.get(recipient_id)
-        if target_node:
-            peer_name = target_node.name
-            logger.info(f"Recipient {recipient_id} identified as peer '{peer_name}' in topology.")
-        # Check groups
-        elif recipient_id in p2p_service.network_manager.groups:
-            peer_name = p2p_service.network_manager.groups[recipient_id].name
-            is_group = True
-            logger.info(f"Recipient {recipient_id} identified as group '{peer_name}'.")
-        else:
-            logger.warning(
-                f"Recipient {recipient_id} NOT found in local topology nodes or groups. It might be an offline node or a new group."
-            )
-
-        target_label = f"Group: {peer_name}" if is_group else peer_name
-        logger.info(f"Transmitting P2P message to {recipient_id} ({target_label})...")
-
-        try:
-            # Differentiate simple string vs complex dictionary payload
-            if isinstance(content, dict):
-                msg_content = content
-                webrtc_payload_dict = content.copy()
-                webrtc_payload_dict["message_id"] = msg_id  # CRITICAL: Include unique ID
-                webrtc_payload_dict["timestamp"] = (
-                    msg_timestamp.isoformat()
-                )  # PROPAGATE SOURCE TIMESTAMP
-                if "message_type" not in webrtc_payload_dict:
-                    webrtc_payload_dict["message_type"] = "DIRECT"
-                import json
-
-                webrtc_payload = json.dumps(webrtc_payload_dict)
-            else:
-                msg_content = {"text": text_to_check}
-                import json
-
-                webrtc_payload = json.dumps(
-                    {
-                        "text": text_to_check,
-                        "message_type": "DIRECT",
-                        "message_id": msg_id,
-                        "timestamp": msg_timestamp.isoformat(),  # PROPAGATE SOURCE TIMESTAMP
-                    }
-                )
-
-            # Map to protocol message types
-            # GROUP messages should NOT use WebRTC (WebRTC is for peer-to-peer)
-            # Only use WebRTC for DIRECT TEXT messages
-            use_webrtc = recipient_type == "direct" and package_type == "chat"
-
-            sent_via_webrtc = False
-            if use_webrtc:
-                sent_via_webrtc = await p2p_service.webrtc_manager.send_message(
-                    recipient_id, webrtc_payload
-                )
-
-            if sent_via_webrtc:
-                logger.info(
-                    f"[{recipient_id}] Message transmitted via WebRTC: {text_to_check[:100]}..."
-                )
-                success_final = True
-                mode = "webrtc"
-            else:
-                # Fallback to HTTP/Relay (or direct for GROUP messages)
-                # For GROUP messages, use broadcast_to_group if available, otherwise use send_message
-                if recipient_type == "group":
-                    # Use the dedicated group broadcast method
-                    success = await p2p_service.broadcast_to_group(
-                        recipient_id, text_to_check, message_id=msg_id, timestamp=msg_timestamp
-                    )
-                    mode = "group_broadcast"
-                else:
-                    # Pass the unique business-level msg_id to the protocol layer
-                    success = await p2p_service.send_message(
-                        recipient_id,
-                        msg_content,
-                        msg_type=package_type,
-                        message_id=msg_id,
-                        timestamp=msg_timestamp,
-                    )
-                    mode = "http_relay"
-                if success:
-                    success_final = True
-                    # Log based on transmission mode
-                    if mode == "group_broadcast":
-                        logger.info(
-                            f"[{recipient_id}] Group Broadcast successfully initiated: {text_to_check[:100]}..."
-                        )
-                    else:
-                        logger.info(
-                            f"[{recipient_id}] Message transmitted via HTTP/Relay: {text_to_check[:100]}..."
-                        )
-                    # Trigger Upgrade if simple text and not already connected/connecting
-                    # CRITICAL: Only for DIRECT messages!
-                    if not isinstance(content, dict) and recipient_type == "direct":
-                        pc = p2p_service.webrtc_manager.pcs.get(recipient_id.lower())
-                        if not pc or (
-                            pc.signalingState == "stable"
-                            and pc.connectionState not in ["connecting", "connected"]
-                        ):
-                            asyncio.create_task(
-                                p2p_service.webrtc_manager.initiate_connection(recipient_id)
-                            )
-                else:
-                    logger.error(
-                        f"[{recipient_id}] FINAL FAILURE: Failed to transmit P2P message via ANY path (target={recipient_id})"
-                    )
-                    success_final = False
-
-            # 4. Update Status and Notify Gateway
-            new_status = "sent" if success_final else "failed"
-
-            # Find the message object to update status
-            target_msg = None
-            for m in reversed(self.history):
-                if m.id == msg_id:
-                    target_msg = m
-                    break
-
-            if target_msg:
-                target_msg.status = new_status
-
-            self.resident_memory.update_message_status(msg_id, new_status, topic=package_type)
-
-            await self.message_bus.publish_outbound(
-                OutboundMessage(
-                    channel="gateway",
-                    session_id=norm_target,
-                    content=msg_id,
-                    type="status_update",
-                    metadata={"message_id": msg_id, "status": new_status},
-                )
-            )
-
-            if success_final:
-                return {"success": True, "mode": mode}
-            else:
-                return {"success": False, "error": "All transport paths failed"}
-
-        except Exception as e:
-            logger.error(f"Failed to transmit P2P message to {recipient_id}: {e}")
-            return {"success": False, "error": str(e)}
 
     async def handle_remote_delivery_error(self, message_id: str, error_content: Any):
         """
@@ -7413,506 +6169,3 @@ async def finalize_daily_group_aip_archive_proxy(
 
 
 agent_service = AgentService()
-
-
-# ========================================================
-# [Autonomous Evolution Patch] AIP-5A40-6DB845: ToolExecutionPipeline with Dependency-Aware Scheduling and Result Compaction
-# ========================================================
-# === backend/app/services/adaptive_tool_pruner.py ===
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any, Callable
-from collections import defaultdict, deque
-import threading
-import json
-
-
-@dataclass
-class ToolCall:
-    tool_id: str
-    parameters: Dict[str, Any]
-    dependencies: List[str] = field(default_factory=list)
-    result: Optional[Any] = None
-    status: str = 'pending'  # pending | running | completed | failed
-
-
-@dataclass
-class ToolResultCompactor:
-    max_output_chars: int = 2000
-    min_output_chars: int = 100
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-
-    def compact(self, result: Any) -> str:
-        with self._lock:
-            text = result if isinstance(result, str) else json.dumps(result, default=str)
-            if len(text) <= self.max_output_chars:
-                return text
-            head_len = int(self.max_output_chars * 0.4)
-            tail_len = int(self.max_output_chars * 0.4)
-            head = text[:head_len]
-            tail = text[-tail_len:]
-            saved = len(text) - head_len - tail_len
-            return f"{head}\n[...compacted {saved} chars...]\n{tail}"
-
-
-class ToolExecutionPipeline:
-    def __init__(self, compactor: Optional[ToolResultCompactor] = None):
-        self._lock = threading.Lock()
-        self.compactor = compactor or ToolResultCompactor()
-        self._call_graph: Dict[str, ToolCall] = {}
-
-    def add_tool_call(self, call: ToolCall) -> None:
-        with self._lock:
-            if len(call.parameters) > 50:
-                raise ValueError(f"Too many parameters: {len(call.parameters)} > 50")
-            for dep in call.dependencies:
-                if dep not in self._call_graph:
-                    raise ValueError(f"Unknown dependency: {dep}")
-            self._call_graph[call.tool_id] = call
-
-    def _topological_sort(self) -> List[str]:
-        in_deg = {tid: len(c.dependencies) for tid, c in self._call_graph.items()}
-        fwd: Dict[str, List[str]] = defaultdict(list)
-        for tid, c in self._call_graph.items():
-            for dep in c.dependencies:
-                fwd[dep].append(tid)
-        queue = deque(t for t, d in in_deg.items() if d == 0)
-        order: List[str] = []
-        while queue:
-            node = queue.popleft()
-            order.append(node)
-            for nb in fwd[node]:
-                in_deg[nb] -= 1
-                if in_deg[nb] == 0:
-                    queue.append(nb)
-        if len(order) != len(self._call_graph):
-            raise ValueError("Circular dependency detected")
-        return order
-
-    def execute(self, executor: Callable[[ToolCall], Any]) -> Dict[str, Any]:
-        with self._lock:
-            order = self._topological_sort()
-        results: Dict[str, Any] = {}
-        for tid in order:
-            call = self._call_graph[tid]
-            try:
-                call.status = 'running'
-                raw = executor(call)
-                call.result = self.compactor.compact(raw)
-                call.status = 'completed'
-            except Exception as exc:
-                call.status = 'failed'
-                call.result = f"Error: {str(exc)[:200]}"
-            results[tid] = call.result
-        return results
-
-
-# === Integration in agent_service.py (excerpt) ===
-# from .adaptive_tool_pruner import ToolExecutionPipeline, ToolCall
-#
-# class AgentService:
-#     def execute_tool_batch(self, tool_calls: List[Dict]) -> Dict[str, Any]:
-#         pipeline = ToolExecutionPipeline()
-#         for tc in tool_calls:
-#             pipeline.add_tool_call(ToolCall(
-#                 tool_id=tc['tool_id'],
-#                 parameters=tc.get('parameters', {}),
-#                 dependencies=tc.get('dependencies', []),
-#             ))
-#         return pipeline.execute(self._execute_single_tool)
-
-
-# === Unit Tests ===
-def test_compactor_respects_limits():
-    c = ToolResultCompactor(max_output_chars=100, min_output_chars=10)
-    out = c.compact("x" * 500)
-    assert len(out) <= 150 and "compacted" in out
-
-def test_topo_sort_respects_deps():
-    p = ToolExecutionPipeline()
-    p.add_tool_call(ToolCall(tool_id="A", parameters={}))
-    p.add_tool_call(ToolCall(tool_id="B", parameters={}, dependencies=["A"]))
-    order = p._topological_sort()
-    assert order.index("A") < order.index("B")
-
-def test_failure_fallback():
-    p = ToolExecutionPipeline()
-    p.add_tool_call(ToolCall(tool_id="t1", parameters={}))
-    res = p.execute(lambda c: (_ for _ in ()).throw(RuntimeError("crash")))
-    assert "Error:" in res["t1"] and len(res["t1"]) < 250
-
-
-# ========================================================
-# [Autonomous Evolution Patch] AIP-5A40-01A6A6: Reputation-Weighted Quadratic Voting with Governance Integration
-# ========================================================
-import threading
-import logging
-from typing import Dict, List, Tuple, Optional
-from collections import defaultdict
-import math
-
-logger = logging.getLogger(__name__)
-
-
-class ReputationWeightedQuadraticVoting:
-    """Thread-safe reputation-weighted quadratic voting with deduplication and balance checking.
-    
-    Voting power = vote_count * sqrt(reputation)
-    Cost = voting_power^2
-    
-    This is NOT EigenTrust. Reputation values are externally managed.
-    """
-    
-    def __init__(self, initial_reputations: Optional[Dict[str, float]] = None):
-        self._lock = threading.Lock()
-        self._reputations: Dict[str, float] = {}
-        self._votes: Dict[str, Dict[str, int]] = defaultdict(dict)  # proposal_id -> {voter_id: vote_count}
-        self._balances: Dict[str, float] = defaultdict(float)
-        
-        if initial_reputations:
-            for node_id, rep in initial_reputations.items():
-                try:
-                    self._reputations[node_id] = self._validate_reputation(rep)
-                except (ValueError, TypeError) as e:
-                    logger.error(f"Invalid initial reputation for {node_id}: {e}")
-    
-    def _validate_reputation(self, reputation: float) -> float:
-        """Bounds check reputation value [0.0, 1.0]."""
-        try:
-            rep = float(reputation)
-            if math.isnan(rep) or math.isinf(rep):
-                raise ValueError(f"Reputation must be finite, got {rep}")
-            return max(0.0, min(1.0, rep))
-        except (ValueError, TypeError) as e:
-            raise ValueError(f"Invalid reputation value: {e}")
-    
-    def _validate_vote_count(self, votes: int) -> int:
-        """Bounds check vote count [0, 1000]."""
-        try:
-            votes = int(votes)
-            return max(0, min(1000, votes))
-        except (ValueError, TypeError) as e:
-            raise ValueError(f"Invalid vote count: {e}")
-    
-    def update_reputation(self, node_id: str, reputation: float) -> None:
-        """Update node reputation with thread safety."""
-        try:
-            with self._lock:
-                self._reputations[node_id] = self._validate_reputation(reputation)
-                logger.debug(f"Updated reputation for {node_id}: {reputation}")
-        except Exception as e:
-            logger.error(f"Failed to update reputation for {node_id}: {e}")
-            raise
-    
-    def update_balance(self, node_id: str, balance: float) -> None:
-        """Update node balance for vote cost verification."""
-        try:
-            with self._lock:
-                self._balances[node_id] = max(0.0, float(balance))
-        except (ValueError, TypeError) as e:
-            logger.error(f"Invalid balance for {node_id}: {e}")
-            raise ValueError(f"Invalid balance: {e}")
-    
-    def cast_votes(self, voter_id: str, proposal_id: str, vote_count: int) -> float:
-        """Cast quadratic votes weighted by reputation with deduplication and balance check.
-        
-        Returns cost if successful, raises exception if validation fails.
-        """
-        try:
-            vote_count = self._validate_vote_count(vote_count)
-            
-            with self._lock:
-                # Vote deduplication: prevent double-voting
-                if voter_id in self._votes[proposal_id]:
-                    raise ValueError(f"Voter {voter_id} has already voted on proposal {proposal_id}")
-                
-                # Get reputation (default 0.5 for new voters)
-                reputation = self._reputations.get(voter_id, 0.5)
-                
-                # Calculate cost
-                weighted_votes = vote_count * math.sqrt(reputation)
-                cost = weighted_votes ** 2
-                
-                # Balance checking
-                current_balance = self._balances.get(voter_id, 0.0)
-                if current_balance < cost:
-                    raise ValueError(
-                        f"Insufficient balance for {voter_id}: required {cost:.2f}, "
-                        f"available {current_balance:.2f}"
-                    )
-                
-                # Record vote (deduplicated - overwrites if somehow called again)
-                self._votes[proposal_id][voter_id] = vote_count
-                
-                # Deduct balance
-                self._balances[voter_id] = current_balance - cost
-                
-                logger.info(
-                    f"Vote cast: {voter_id} -> {proposal_id}, "
-                    f"votes={vote_count}, cost={cost:.2f}, rep={reputation:.2f}"
-                )
-                
-                return cost
-                
-        except ValueError as e:
-            logger.warning(f"Vote casting failed: {e}")
-            raise
-        except Exception as e:
-            logger.error(f"Unexpected error in cast_votes: {e}")
-            raise RuntimeError(f"Vote casting system error: {e}")
-    
-    def get_proposal_results(self, proposal_id: str) -> Dict[str, Tuple[int, float]]:
-        """Get weighted vote totals for a proposal.
-        
-        Returns: Dict[voter_id, (raw_votes, weighted_votes)]
-        """
-        try:
-            with self._lock:
-                results = {}
-                for voter_id, vote_count in self._votes[proposal_id].items():
-                    reputation = self._reputations.get(voter_id, 0.5)
-                    weighted = vote_count * math.sqrt(reputation)
-                    results[voter_id] = (vote_count, weighted)
-                return results
-        except Exception as e:
-            logger.error(f"Error getting proposal results: {e}")
-            raise RuntimeError(f"Failed to retrieve proposal results: {e}")
-    
-    def calculate_quadratic_cost(self, vote_count: int, reputation: float = 0.5) -> float:
-        """Calculate cost for given votes and reputation."""
-        try:
-            vote_count = self._validate_vote_count(vote_count)
-            reputation = self._validate_reputation(reputation)
-            weighted = vote_count * math.sqrt(reputation)
-            return weighted ** 2
-        except Exception as e:
-            logger.error(f"Error calculating cost: {e}")
-            raise
-    
-    def has_voted(self, voter_id: str, proposal_id: str) -> bool:
-        """Check if voter has already voted on proposal."""
-        with self._lock:
-            return voter_id in self._votes[proposal_id]
-    
-    def get_voter_balance(self, voter_id: str) -> float:
-        """Get current balance for voter."""
-        with self._lock:
-            return self._balances.get(voter_id, 0.0)
-
-
-# Integration interface for governance.py
-def integrate_with_governance(governance_module):
-    """Integration point for governance.py
-    
-    Example usage in governance.py:
-        from .reputation_voting import ReputationWeightedQuadraticVoting
-        
-        voting_system = ReputationWeightedQuadraticVoting()
-        
-        def cast_governance_vote(voter_id, proposal_id, vote_count):
-            cost = voting_system.cast_votes(voter_id, proposal_id, vote_count)
-            # Record vote in governance ledger
-            return cost
-    """
-    logger.info("Reputation-weighted quadratic voting integrated with governance module")
-    return ReputationWeightedQuadraticVoting()
-
-
-# Integration interface for agent_service.py
-def integrate_with_agent_service(agent_service_module):
-    """Integration point for agent_service.py
-    
-    Example usage in agent_service.py:
-        from .reputation_voting import ReputationWeightedQuadraticVoting
-        
-        voting_system = ReputationWeightedQuadraticVoting()
-        
-        def update_agent_reputation(agent_id, reputation):
-            voting_system.update_reputation(agent_id, reputation)
-            
-        def update_agent_balance(agent_id, balance):
-            voting_system.update_balance(agent_id, balance)
-    """
-    logger.info("Reputation-weighted quadratic voting integrated with agent service")
-    return ReputationWeightedQuadraticVoting()
-
-
-def test_reputation_weighted_quadratic_voting():
-    """Comprehensive test suite."""
-    print("Running tests...")
-    
-    # Test 1: Basic quadratic cost calculation
-    voting = ReputationWeightedQuadraticVoting({'node1': 1.0, 'node2': 0.25})
-    cost = voting.calculate_quadratic_cost(4, 1.0)
-    assert cost == 16.0, f"Expected 16.0, got {cost}"
-    print("✓ Test 1: Basic cost calculation")
-    
-    # Test 2: Reputation weighting
-    cost_low_rep = voting.calculate_quadratic_cost(4, 0.25)
-    assert cost_low_rep == 4.0, f"Expected 4.0, got {cost_low_rep}"
-    print("✓ Test 2: Reputation weighting")
-    
-    # Test 3: Bounds checking
-    voting.update_reputation('test', 1.5)
-    assert voting._reputations['test'] == 1.0, "Reputation should be capped at 1.0"
-    print("✓ Test 3: Bounds checking")
-    
-    # Test 4: Vote deduplication
-    voting.update_balance('voter1', 100.0)
-    voting.cast_votes('voter1', 'prop1', 2)
-    try:
-        voting.cast_votes('voter1', 'prop1', 3)  # Should fail - already voted
-        assert False, "Should have raised ValueError for double voting"
-    except ValueError as e:
-        assert "already voted" in str(e).lower()
-    print("✓ Test 4: Vote deduplication")
-    
-    # Test 5: Balance checking
-    voting.update_balance('voter2', 5.0)
-    try:
-        voting.cast_votes('voter2', 'prop2', 10)  # Cost would be 100 * 0.5 = 50
-        assert False, "Should have raised ValueError for insufficient balance"
-    except ValueError as e:
-        assert "insufficient balance" in str(e).lower()
-    print("✓ Test 5: Balance checking")
-    
-    # Test 6: Exception handling
-    try:
-        voting.update_reputation('bad_node', 'not_a_number')
-        assert False, "Should have raised ValueError"
-    except ValueError:
-        pass
-    print("✓ Test 6: Exception handling")
-    
-    # Test 7: has_voted check
-    assert voting.has_voted('voter1', 'prop1') == True
-    assert voting.has_voted('voter1', 'prop2') == False
-    print("✓ Test 7: has_voted check")
-    
-    print("\nAll tests passed! ✓")
-
-
-if __name__ == '__main__':
-    test_reputation_weighted_quadratic_voting()
-
-
-# ========================================================
-# [Autonomous Evolution Patch] AIP-5A40-068AF5: QuadraticVotingHelper based on EigenTrust: Fast and Robust Di
-# ========================================================
-import threading
-from typing import Dict, List, Tuple
-from collections import defaultdict
-
-class QuadraticVotingHelper:
-    """Thread-safe quadratic voting with EigenTrust-based reputation weighting."""
-    
-    def __init__(self, initial_trust: float = 0.5, convergence_threshold: float = 1e-6):
-        self._lock = threading.RLock()
-        self._trust_scores: Dict[str, float] = defaultdict(lambda: initial_trust)
-        self._convergence_threshold = max(1e-9, min(1e-3, float(convergence_threshold)))
-        self._initial_trust = max(0.0, min(1.0, float(initial_trust)))
-    
-    def calculate_vote_cost(self, votes: int) -> float:
-        """Calculate quadratic cost: cost = votes^2."""
-        votes = max(0, int(votes))
-        return float(votes * votes)
-    
-    def get_weighted_voting_power(self, voter_id: str, votes: int) -> Tuple[float, float]:
-        """Calculate trust-weighted voting power and cost.
-        
-        Returns: (weighted_power, cost)
-        """
-        votes = max(0, int(votes))
-        with self._lock:
-            trust = self._trust_scores.get(voter_id, self._initial_trust)
-        
-        trust = max(0.0, min(1.0, float(trust)))
-        weighted_power = float(votes) * trust
-        cost = self.calculate_vote_cost(votes)
-        return weighted_power, cost
-    
-    def update_trust_scores(self, peer_ratings: Dict[str, Dict[str, float]], 
-                            max_iterations: int = 50) -> Dict[str, float]:
-        """EigenTrust-style iterative trust computation.
-        
-        Args:
-            peer_ratings: {rater_id: {ratee_id: rating}} where rating in [0, 1]
-            max_iterations: Max iterations for convergence (bounded to [1, 100])
-        
-        Returns:
-            Updated trust scores
-        """
-        max_iterations = max(1, min(100, int(max_iterations)))
-        
-        # Validate and normalize ratings
-        normalized_ratings = defaultdict(list)
-        for rater_id, ratings in peer_ratings.items():
-            rater_trust = self._trust_scores.get(rater_id, self._initial_trust)
-            for ratee_id, rating in ratings.items():
-                rating = max(0.0, min(1.0, float(rating)))
-                normalized_ratings[ratee_id].append((rater_id, rating, rater_trust))
-        
-        # Iterative trust computation
-        with self._lock:
-            new_scores = dict(self._trust_scores)
-            
-            for _ in range(max_iterations):
-                updated = {}
-                for ratee_id in normalized_ratings:
-                    weighted_sum = 0.0
-                    trust_sum = 0.0
-                    for rater_id, rating, rater_trust in normalized_ratings[ratee_id]:
-                        weighted_sum += rating * rater_trust
-                        trust_sum += rater_trust
-                    
-                    if trust_sum > 0:
-                        updated[ratee_id] = weighted_sum / trust_sum
-                    else:
-                        updated[ratee_id] = self._initial_trust
-                
-                # Check convergence
-                max_delta = max(
-                    abs(updated.get(pid, self._initial_trust) - new_scores.get(pid, self._initial_trust))
-                    for pid in updated
-                ) if updated else 0.0
-                
-                new_scores.update(updated)
-                
-                if max_delta < self._convergence_threshold:
-                    break
-            
-            self._trust_scores.update(new_scores)
-            return dict(self._trust_scores)
-    
-    def get_trust_score(self, voter_id: str) -> float:
-        """Get current trust score for a voter."""
-        with self._lock:
-            return float(self._trust_scores.get(voter_id, self._initial_trust))
-
-
-def test_quadratic_voting_helper():
-    """Minimal test suite for QuadraticVotingHelper."""
-    helper = QuadraticVotingHelper(initial_trust=0.8)
-    
-    # Test 1: Quadratic cost calculation
-    assert helper.calculate_vote_cost(3) == 9.0, "Vote cost should be 3^2 = 9"
-    assert helper.calculate_vote_cost(0) == 0.0, "Zero votes should cost 0"
-    
-    # Test 2: Weighted voting power with trust
-    power, cost = helper.get_weighted_voting_power("voter1", 4)
-    assert abs(power - 3.2) < 1e-6, "Power should be 4 * 0.8 = 3.2"
-    assert cost == 16.0, "Cost should be 4^2 = 16"
-    
-    # Test 3: Trust score update with peer ratings
-    ratings = {
-        "voter1": {"voter2": 0.9, "voter3": 0.7},
-        "voter2": {"voter1": 0.8, "voter3": 0.6}
-    }
-    updated = helper.update_trust_scores(ratings, max_iterations=10)
-    assert "voter1" in updated and "voter2" in updated, "Trust scores should be updated"
-    assert all(0.0 <= score <= 1.0 for score in updated.values()), "All scores must be in [0, 1]"
-    
-    print("All tests passed!")
-
-
-if __name__ == "__main__":
-    test_quadratic_voting_helper()

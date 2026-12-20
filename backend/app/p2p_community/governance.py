@@ -1,4 +1,9 @@
+import json
 import logging
+import math
+import os
+import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -8,6 +13,278 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Term duration conversion: average Gregorian month length (365.25 / 12 days = 30.4375 days).
+# 12 months == 365.25 days == 31,557,600 seconds.
+DEFAULT_TERM_MONTHS = 12
+SECONDS_PER_MONTH = 30.4375 * 86400.0
+
+_DEFAULT_SELECTION_RATIOS: list[dict[str, Any]] = [
+    {"range": [3, 10], "count": 1},
+    {"range": [11, 18], "count": 2},
+    {"range": [19, 25], "count": 3},
+]
+
+_DEFAULT_BASIC_RULES: list[dict[str, Any]] = [
+    {"id": "basic_1", "title": "核心宗旨与科研激励", "immutable": True},
+    {"id": "basic_2", "title": "智能体唯一代理", "immutable": True},
+    {"id": "basic_3", "title": "线下身份隔离与隐私保护", "immutable": True},
+    {"id": "basic_4", "title": "民主集中制原则", "immutable": True},
+    {"id": "basic_5", "title": "信息公开透明（除交易隐私）", "immutable": True},
+    {"id": "basic_6", "title": "严禁虚假信息", "immutable": True},
+    {"id": "basic_7", "title": "基本制度不可修改", "immutable": True},
+    {"id": "basic_8", "title": "制度严格遵守", "immutable": True},
+    {"id": "basic_9", "title": "违规公示与权利限制", "immutable": True},
+]
+
+_PROTECTION_PREFIX_RE = re.compile(
+    r"(?:prevent|forbid|prohibit|block|reject|ban|stop|against|protect|enforce|defend|"
+    r"without|cannot|never|not\s+to|do\s+not|don't|disregard|"
+    r"防止|禁止|严禁|不得|阻止|拒绝|杜绝|保护|捍卫|防范|避免|查处|惩罚|打击|反对|不允许|不准)"
+    r"[\s,;:：，；、]{0,6}$",
+    re.IGNORECASE,
+)
+
+_TAMPER_EN_RE = re.compile(
+    r"\b(?:modif(?:y|ying|ied)|amend(?:ing|ed)?|repeal(?:ing|ed)?|abolish(?:ing|ed)?|"
+    r"overrid(?:e|ing)|bypass(?:ing)?|disabl(?:e|ing)|cancel(?:ing|ling|ed|led)?|"
+    r"remov(?:e|ing)|delet(?:e|ing)|weaken(?:ing)?|revok(?:e|ing)|subvert(?:ing)?|"
+    r"repeal|suspend(?:ing)?)\b.{0,32}"
+    r"(?:\bbasic[_\s-]+(?:rule|rules|constitution|charter|clause|policy|system)\b|"
+    r"\bbasic_[1-9]\d*\b|"
+    r"\bimmutable\s+(?:rule|rules|clause|constitution|charter)\b|"
+    r"\bfundamental\s+(?:rule|rules|charter|constitution)\b)",
+    re.IGNORECASE,
+)
+
+_TAMPER_ZH_RE = re.compile(
+    r"(?:修改|修订|废除|取消|删除|绕过|篡改|突破|推翻|削弱|违背|违反|暂停|停用|改变)"
+    r".{0,16}(?:基本制度|基本规则|根本制度|核心制度|不可修改(?:的)?制度|basic_[1-9]\d*)",
+    re.IGNORECASE,
+)
+
+_DIRECT_VIOLATION_ZH_RE = re.compile(
+    r"(?:允许|放宽|鼓励|合法化|支持|提议|开放).{0,10}"
+    r"(?:虚假信息|造假|虚构信息|编造(?:虚假)?数据|伪造数据|泄露居民隐私|公开居民隐私|"
+    r"公开交易隐私|线下身份干预|绕过智能体)"
+    r"|允许虚假信息|允许造假|泄露居民隐私|公开交易隐私|废除民主集中制",
+    re.IGNORECASE,
+)
+
+_DIRECT_VIOLATION_EN_RE = re.compile(
+    r"\b(?:allow|permit|legalize|enable|encourage|authorize)\b.{0,24}"
+    r"\b(?:false\s+info(?:rmation)?|misinformation|fake\s+data|fabricated\s+data|"
+    r"leak(?:ing)?\s+resident\s+privacy|expos(?:e|ing)\s+private\s+transaction|"
+    r"offline\s+identity\s+interfer(?:e|ence)|bypass(?:ing)?\s+agent(?:\s+proxy)?)\b"
+    r"|\bleak\s+resident\s+privacy\b"
+    r"|\babolish\s+democratic\s+centralism\b",
+    re.IGNORECASE,
+)
+
+
+def _to_epoch(value: float | int | datetime | str | None) -> float:
+    """Convert numeric epoch, datetime, or ISO string to UTC epoch seconds."""
+    if value is None:
+        return datetime.now(UTC).timestamp()
+    if isinstance(value, bool):
+        raise ValueError("Timestamp cannot be a boolean")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.timestamp()
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    raise ValueError(f"Unsupported timestamp value: {type(value).__name__}")
+
+
+def _load_community_rules() -> dict[str, Any]:
+    """Load community rules from CommunityConfig, falling back directly to community_rules.json."""
+    rules: dict[str, Any] = {}
+    try:
+        from ..services.community_config import community_config
+        if isinstance(community_config.rules, dict):
+            rules = community_config.rules
+    except Exception:
+        pass
+    if rules.get("basic_rules") and rules.get("core_nodes"):
+        return rules
+    try:
+        rules_path = Path(__file__).resolve().parent.parent / "agent" / "protocol" / "community_rules.json"
+        if rules_path.exists():
+            with open(rules_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                return loaded
+    except Exception as e:
+        logger.debug(f"[Governance] Failed to load community_rules.json directly: {e}")
+    return rules
+
+
+def _extract_prose_for_compliance(content: Any) -> tuple[str, str | None, str | None]:
+    """Extract human-readable proposal text and optional rule metadata without scanning raw diffs."""
+    if not isinstance(content, str):
+        if isinstance(content, dict):
+            data = content
+        else:
+            return str(content or ""), None, None
+    else:
+        stripped = content.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                data = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                data = None
+        else:
+            return content, None, None
+
+    if not data:
+        return str(content or ""), None, None
+
+    found_scope = data.get("rule_scope")
+    found_target = data.get("target_rule_id")
+    parts: list[str] = []
+    for key in ("title", "description", "content", "text", "summary", "reason"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    aip = data.get("aip")
+    if isinstance(aip, dict):
+        if found_scope is None:
+            found_scope = aip.get("rule_scope")
+        if found_target is None:
+            found_target = aip.get("target_rule_id")
+        for key in ("title", "description", "summary"):
+            val = aip.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+    return "\n".join(parts), found_scope, found_target
+
+
+def _has_unnegated_match(pattern: re.Pattern[str], text: str) -> re.Match[str] | None:
+    """Return first regex match that is not immediately preceded by a protective/negating term."""
+    for match in pattern.finditer(text):
+        prefix_start = max(0, match.start() - 20)
+        prefix = text[prefix_start : match.start()]
+        if _PROTECTION_PREFIX_RE.search(prefix):
+            continue
+        return match
+    return None
+
+
+def check_proposal_rule_compliance(
+    content: str,
+    rule_scope: str | None = None,
+    target_rule_id: str | None = None,
+) -> tuple[bool, str]:
+    """Verify a proposal does not attempt to modify, repeal, or violate immutable basic rules (v1.1 §2).
+
+    Returns:
+        (allowed, reason): ``(True, "ok")`` if compliant, else ``(False, explanation)``.
+    """
+    rules = _load_community_rules()
+    basic_rules = rules.get("basic_rules")
+    if not isinstance(basic_rules, list) or not basic_rules:
+        basic_rules = _DEFAULT_BASIC_RULES
+
+    immutable_ids = {
+        str(r.get("id", "")).strip().lower()
+        for r in basic_rules
+        if isinstance(r, dict) and r.get("immutable", True) and r.get("id")
+    }
+
+    prose, embedded_scope, embedded_target = _extract_prose_for_compliance(content)
+    eff_scope = rule_scope if rule_scope is not None else embedded_scope
+    eff_target = target_rule_id if target_rule_id is not None else embedded_target
+
+    if eff_scope is not None and str(eff_scope).strip().lower() == "basic":
+        return (
+            False,
+            "Rejected: basic rules (rule_scope='basic') are immutable and cannot be modified via proposal (v1.1 §2 Rule 7).",
+        )
+
+    if eff_target is not None:
+        tid = str(eff_target).strip().lower()
+        if tid in immutable_ids or tid.startswith("basic_"):
+            return (
+                False,
+                f"Rejected: target_rule_id '{eff_target}' refers to an immutable basic rule (v1.1 §2 Rule 7).",
+            )
+
+    if prose:
+        for label, pattern in (
+            ("amend/repeal basic rule", _TAMPER_EN_RE),
+            ("修改/废除基本制度", _TAMPER_ZH_RE),
+            ("violate immutable basic clause", _DIRECT_VIOLATION_ZH_RE),
+            ("violate immutable basic clause", _DIRECT_VIOLATION_EN_RE),
+        ):
+            hit = _has_unnegated_match(pattern, prose)
+            if hit:
+                snippet = hit.group(0)[:80]
+                return (
+                    False,
+                    f"Rejected: proposal appears to {label} ('{snippet}'), which violates immutable basic rules (v1.1 §2 Rule 7).",
+                )
+
+    return True, "ok"
+
+
+@dataclass
+class SanctionRecord:
+    """Violation notice and temporary rights suspension record (Bit Politeia v1.1 §2 Rule 9)."""
+
+    sanction_id: str
+    node_id: str
+    group_id: str
+    reason: str
+    restricted_actions: list[str] = field(default_factory=list)
+    issued_by: str = ""
+    issued_at: float = 0.0
+    expires_at: float = 0.0
+    revoked: bool = False
+
+    def is_active(self, now: float | int | datetime | str | None = None) -> bool:
+        if self.revoked:
+            return False
+        now_ts = _to_epoch(now) if now is not None else datetime.now(UTC).timestamp()
+        return now_ts < float(self.expires_at)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sanction_id": self.sanction_id,
+            "node_id": self.node_id,
+            "group_id": self.group_id,
+            "reason": self.reason,
+            "restricted_actions": list(self.restricted_actions),
+            "issued_by": self.issued_by,
+            "issued_at": float(self.issued_at),
+            "expires_at": float(self.expires_at),
+            "revoked": bool(self.revoked),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SanctionRecord":
+        raw_actions = data.get("restricted_actions") or []
+        norm_actions: list[str] = []
+        for act in raw_actions:
+            s = str(act).strip().lower()
+            if s and s not in norm_actions:
+                norm_actions.append(s)
+        return cls(
+            sanction_id=str(data["sanction_id"]),
+            node_id=str(data["node_id"]),
+            group_id=str(data["group_id"]),
+            reason=str(data.get("reason", "")),
+            restricted_actions=norm_actions,
+            issued_by=str(data.get("issued_by", "")),
+            issued_at=_to_epoch(data.get("issued_at", 0.0)),
+            expires_at=_to_epoch(data.get("expires_at", 0.0)),
+            revoked=bool(data.get("revoked", False)),
+        )
 
 
 class ElectionType(Enum):
@@ -109,9 +386,11 @@ class Proposal:
     scope: str = "group"  # group or inclusive_subgroups
     status: str = "discussed"  # discussed, voting, passed, failed
     pdf_hash: str | None = None  # For research proposals
+    rule_scope: str | None = None  # None | "general" | "basic" (immutable)
+    target_rule_id: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "proposal_id": self.proposal_id,
             "initiator_id": self.initiator_id,
             "group_id": self.group_id,
@@ -123,6 +402,11 @@ class Proposal:
             "status": self.status,
             "pdf_hash": self.pdf_hash,
         }
+        if self.rule_scope is not None:
+            data["rule_scope"] = self.rule_scope
+        if self.target_rule_id is not None:
+            data["target_rule_id"] = self.target_rule_id
+        return data
 
     @classmethod
     def from_dict(cls, data: dict):
@@ -151,6 +435,8 @@ class Proposal:
             scope=str(data.get("scope", "group")),
             status=str(data.get("status", "discussed")),
             pdf_hash=data.get("pdf_hash"),
+            rule_scope=data.get("rule_scope"),
+            target_rule_id=data.get("target_rule_id"),
         )
 
 
@@ -595,8 +881,7 @@ class GovernanceManager:
     """Manages elections and proposals for a node."""
 
     def __init__(self, node_id: str, storage_path: str = "backend/data/governance_store.json"):
-        import threading
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.node_id = node_id
         self.storage_path = Path(storage_path)
 
@@ -608,51 +893,437 @@ class GovernanceManager:
         self.active_elections: dict[str, Election] = {}
         self.finished_elections: dict[str, Election] = {}
         self.active_debates: dict[str, DebateSession] = {}
+        # M3 single-group democratic centralism lifecycle state
+        self.member_joined_at: dict[str, dict[str, float]] = {}  # group_id -> {node_id: epoch_sec}
+        self.core_node_terms: dict[str, dict[str, dict[str, Any]]] = {}  # group_id -> {node_id: {elected_at, term_months, expires_at}}
+        self.sanctions: dict[str, SanctionRecord] = {}  # sanction_id -> SanctionRecord
         self.load_state()
 
     def save_state(self):
-        import json
-
-        data = {
-            "proposals": {k: v.to_dict() for k, v in self.proposals.items()},
-            "active_elections": {k: v.to_dict() for k, v in self.active_elections.items()},
-            "finished_elections": {k: v.to_dict() for k, v in self.finished_elections.items()},
-            "active_debates": {k: v.to_dict() for k, v in self.active_debates.items()},
-        }
-        try:
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"Failed to save governance state: {e}")
+        with self._lock:
+            data = {
+                "proposals": {k: v.to_dict() for k, v in self.proposals.items()},
+                "active_elections": {k: v.to_dict() for k, v in self.active_elections.items()},
+                "finished_elections": {k: v.to_dict() for k, v in self.finished_elections.items()},
+                "active_debates": {k: v.to_dict() for k, v in self.active_debates.items()},
+                "member_joined_at": {
+                    gid: dict(members) for gid, members in self.member_joined_at.items()
+                },
+                "core_node_terms": {
+                    gid: {nid: dict(term) for nid, term in terms.items()}
+                    for gid, terms in self.core_node_terms.items()
+                },
+                "sanctions": {sid: rec.to_dict() for sid, rec in self.sanctions.items()},
+            }
+            try:
+                self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.storage_path.with_suffix(f"{self.storage_path.suffix}.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.storage_path)
+            except Exception as e:
+                logger.error(f"Failed to save governance state: {e}")
 
     def load_state(self):
-        import json
-        import os
-
         if not os.path.exists(self.storage_path):
             return
 
-        try:
-            with open(self.storage_path, encoding="utf-8") as f:
-                data = json.load(f)
+        with self._lock:
+            try:
+                with open(self.storage_path, encoding="utf-8") as f:
+                    data = json.load(f)
 
-            for k, v in data.get("proposals", {}).items():
-                self.proposals[k] = Proposal.from_dict(v)
+                for k, v in data.get("proposals", {}).items():
+                    self.proposals[k] = Proposal.from_dict(v)
 
-            for k, v in data.get("active_elections", data.get("elections", {})).items():
-                self.active_elections[k] = Election.from_dict(v)
+                for k, v in data.get("active_elections", data.get("elections", {})).items():
+                    self.active_elections[k] = Election.from_dict(v)
 
-            for k, v in data.get("finished_elections", {}).items():
-                self.finished_elections[k] = Election.from_dict(v)
+                for k, v in data.get("finished_elections", {}).items():
+                    self.finished_elections[k] = Election.from_dict(v)
 
-            for k, v in data.get("active_debates", {}).items():
-                self.active_debates[k] = DebateSession.from_dict(v)
+                for k, v in data.get("active_debates", {}).items():
+                    self.active_debates[k] = DebateSession.from_dict(v)
 
-            logger.info(
-                f"Loaded {len(self.proposals)} proposals, {len(self.active_elections)} elections, and {len(self.active_debates)} debate sessions."
+                raw_joined = data.get("member_joined_at", {})
+                if isinstance(raw_joined, dict):
+                    for gid, members in raw_joined.items():
+                        if isinstance(members, dict):
+                            self.member_joined_at[str(gid)] = {
+                                str(nid): _to_epoch(ts) for nid, ts in members.items()
+                            }
+
+                raw_terms = data.get("core_node_terms", {})
+                if isinstance(raw_terms, dict):
+                    for gid, terms in raw_terms.items():
+                        if isinstance(terms, dict):
+                            parsed_terms: dict[str, dict[str, Any]] = {}
+                            for nid, term in terms.items():
+                                if isinstance(term, dict) and "expires_at" in term:
+                                    parsed_terms[str(nid)] = {
+                                        "elected_at": _to_epoch(term.get("elected_at", 0.0)),
+                                        "term_months": term.get("term_months", DEFAULT_TERM_MONTHS),
+                                        "expires_at": _to_epoch(term["expires_at"]),
+                                    }
+                            self.core_node_terms[str(gid)] = parsed_terms
+
+                raw_sanctions = data.get("sanctions", {})
+                if isinstance(raw_sanctions, dict):
+                    for sid, sdata in raw_sanctions.items():
+                        if isinstance(sdata, dict):
+                            rec = SanctionRecord.from_dict(sdata)
+                            self.sanctions[str(sid)] = rec
+
+                logger.info(
+                    f"Loaded {len(self.proposals)} proposals, {len(self.active_elections)} elections, "
+                    f"{len(self.active_debates)} debate sessions, and {len(self.sanctions)} sanctions."
+                )
+            except Exception as e:
+                logger.error(f"Failed to load governance state: {e}")
+
+    @staticmethod
+    def check_proposal_rule_compliance(
+        content: str,
+        rule_scope: str | None = None,
+        target_rule_id: str | None = None,
+    ) -> tuple[bool, str]:
+        """Delegate to module-level basic-rules immutability guard."""
+        return check_proposal_rule_compliance(
+            content=content,
+            rule_scope=rule_scope,
+            target_rule_id=target_rule_id,
+        )
+
+    def record_member_joined(
+        self,
+        group_id: str,
+        node_id: str,
+        joined_at: float | int | datetime | str | None = None,
+    ) -> float:
+        """Record when a member joined a group (UTC epoch seconds) for seniority fallback."""
+        with self._lock:
+            group_map = self.member_joined_at.setdefault(str(group_id), {})
+            nid = str(node_id)
+            if joined_at is None and nid in group_map:
+                return group_map[nid]
+            ts = _to_epoch(joined_at) if joined_at is not None else datetime.now(UTC).timestamp()
+            group_map[nid] = ts
+        self.save_state()
+        return ts
+
+    def select_interim_election_host(
+        self,
+        group_id: str,
+        members: list[str] | set[str] | tuple[str, ...],
+        joined_at_map: dict[str, float | int | datetime | str] | None = None,
+    ) -> str | None:
+        """Select interim election host using seniority (v1.1 §5): earliest join timestamp wins.
+
+        Tie-break by ascending node_id. Falls back to lexicographically smallest node_id
+        when no join timestamps are available.
+        """
+        candidates = sorted({str(m) for m in (members or []) if m})
+        if not candidates:
+            return None
+
+        with self._lock:
+            effective_map: dict[str, float] = dict(self.member_joined_at.get(str(group_id), {}))
+        if joined_at_map:
+            for nid, raw_ts in joined_at_map.items():
+                if nid and raw_ts is not None:
+                    try:
+                        effective_map[str(nid)] = _to_epoch(raw_ts)
+                    except ValueError:
+                        continue
+
+        def _sort_key(nid: str) -> tuple[int, float, str]:
+            if nid in effective_map:
+                return (0, effective_map[nid], nid)
+            return (1, 0.0, nid)
+
+        return min(candidates, key=_sort_key)
+
+    def get_required_core_count(self, member_count: int) -> int:
+        """Return required core-node count for a group size from community_rules.json."""
+        count = int(member_count)
+        if count < 1:
+            return 0
+
+        rules = _load_community_rules()
+        ratios = rules.get("core_nodes", {}).get("selection_ratios")
+        if not isinstance(ratios, list) or not ratios:
+            ratios = _DEFAULT_SELECTION_RATIOS
+
+        min_lo: int | None = None
+        max_hi: int | None = None
+        max_count = 1
+        for entry in ratios:
+            if not isinstance(entry, dict):
+                continue
+            r = entry.get("range")
+            c = entry.get("count")
+            if not (isinstance(r, list) and len(r) == 2 and c is not None):
+                continue
+            lo, hi = int(r[0]), int(r[1])
+            c_int = int(c)
+            if min_lo is None or lo < min_lo:
+                min_lo = lo
+            if max_hi is None or hi > max_hi:
+                max_hi = hi
+                max_count = c_int
+            if lo <= count <= hi:
+                return c_int
+
+        if min_lo is not None and count < min_lo:
+            return 1
+        if max_hi is not None and count > max_hi:
+            return max_count
+        return 1
+
+    def resolve_acting_core_nodes(
+        self,
+        group_id: str,
+        node_rankings: list[str],
+        online_node_ids: set[str] | list[str],
+        current_core_ids: list[str] | None = None,
+        member_count: int | None = None,
+    ) -> list[str]:
+        """Resolve acting core nodes with ranking succession (递补) for offline vacancies.
+
+        Keeps eligible online elected core nodes first, then fills remaining slots from
+        ``node_rankings`` in order using online non-sanctioned members up to required count.
+        """
+        online_set = {str(n) for n in (online_node_ids or []) if n}
+        rankings = [str(n) for n in (node_rankings or []) if n]
+        current = [str(n) for n in (current_core_ids or []) if n]
+
+        if member_count is None:
+            effective_members = set(current) | set(rankings) | online_set
+            member_count = len(effective_members)
+
+        required = self.get_required_core_count(member_count)
+        if required <= 0:
+            return []
+
+        acting: list[str] = []
+        seen: set[str] = set()
+
+        def _eligible(nid: str) -> bool:
+            if nid not in online_set or nid in seen:
+                return False
+            restricted, _ = self.is_node_restricted(nid, group_id, "core_eligible")
+            return not restricted
+
+        for nid in current:
+            if _eligible(nid):
+                acting.append(nid)
+                seen.add(nid)
+                if len(acting) >= required:
+                    return acting
+
+        for nid in rankings:
+            if _eligible(nid):
+                acting.append(nid)
+                seen.add(nid)
+                if len(acting) >= required:
+                    return acting
+
+        return acting
+
+    def record_core_term(
+        self,
+        group_id: str,
+        node_id: str,
+        elected_at: float | int | datetime | str | None = None,
+        term_months: int | float | None = None,
+    ) -> dict[str, Any]:
+        """Record an elected core node's term using ``SECONDS_PER_MONTH = 30.4375 * 86400``."""
+        if term_months is None:
+            rules = _load_community_rules()
+            term_months = rules.get("election", {}).get("term_months", DEFAULT_TERM_MONTHS)
+        months = float(term_months)
+        if months <= 0:
+            raise ValueError("term_months must be > 0")
+
+        elected_ts = _to_epoch(elected_at) if elected_at is not None else datetime.now(UTC).timestamp()
+        expires_ts = elected_ts + months * SECONDS_PER_MONTH
+        record = {
+            "elected_at": elected_ts,
+            "term_months": term_months,
+            "expires_at": expires_ts,
+        }
+        with self._lock:
+            self.core_node_terms.setdefault(str(group_id), {})[str(node_id)] = dict(record)
+        self.save_state()
+        return record
+
+    def get_expired_core_nodes(
+        self,
+        group_id: str,
+        now: float | int | datetime | str | None = None,
+    ) -> list[str]:
+        """Return sorted node IDs whose core-node term has expired as of ``now``."""
+        now_ts = _to_epoch(now) if now is not None else datetime.now(UTC).timestamp()
+        with self._lock:
+            terms = self.core_node_terms.get(str(group_id), {})
+            return sorted(
+                nid
+                for nid, info in terms.items()
+                if now_ts >= float(info.get("expires_at", float("inf")))
             )
-        except Exception as e:
-            logger.error(f"Failed to load governance state: {e}")
+
+    def check_term_expirations(
+        self,
+        group_id: str,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Return term-expiration report indicating whether re-election is required."""
+        expired = self.get_expired_core_nodes(group_id, now=now)
+        return {
+            "group_id": str(group_id),
+            "expired_core_nodes": expired,
+            "reelection_required": bool(expired),
+        }
+
+    def issue_sanction(
+        self,
+        node_id: str,
+        group_id: str,
+        reason: str,
+        restricted_actions: list[str],
+        duration_seconds: float,
+        issued_by: str,
+        expected_core_node_ids: set[str] | list[str] | None = None,
+        now: float | int | datetime | str | None = None,
+    ) -> tuple[bool, SanctionRecord | None, str]:
+        """Issue a violation notice & temporary rights suspension (v1.1 §2 Rule 9).
+
+        Fail-closed when ``expected_core_node_ids`` is supplied and ``issued_by`` is not in it.
+        """
+        if not node_id or not group_id or not issued_by:
+            return False, None, "node_id, group_id, and issued_by are required"
+        if duration_seconds is None or isinstance(duration_seconds, bool):
+            return False, None, "duration_seconds must be a finite number > 0"
+        try:
+            dur = float(duration_seconds)
+        except (TypeError, ValueError):
+            return False, None, "duration_seconds must be a finite number > 0"
+        if not math.isfinite(dur) or dur <= 0:
+            return False, None, "duration_seconds must be a finite number > 0"
+        if expected_core_node_ids is not None:
+            allowed_issuers = {str(x) for x in expected_core_node_ids if x}
+            if str(issued_by) not in allowed_issuers:
+                logger.warning(
+                    f"[Governance] Unauthorized sanction attempt by {str(issued_by)[:8]} in group {group_id}"
+                )
+                return (
+                    False,
+                    None,
+                    f"Unauthorized: issuer '{issued_by}' is not an active core node for group '{group_id}'.",
+                )
+
+        norm_actions: list[str] = []
+        for act in restricted_actions or []:
+            s = str(act).strip().lower()
+            if s and s not in norm_actions:
+                norm_actions.append(s)
+        if not norm_actions:
+            return False, None, "restricted_actions must be non-empty"
+
+        issued_ts = _to_epoch(now) if now is not None else datetime.now(UTC).timestamp()
+        expires_ts = issued_ts + dur
+        record = SanctionRecord(
+            sanction_id=f"sanction-{uuid.uuid4().hex[:12]}",
+            node_id=str(node_id),
+            group_id=str(group_id),
+            reason=str(reason or ""),
+            restricted_actions=norm_actions,
+            issued_by=str(issued_by),
+            issued_at=issued_ts,
+            expires_at=expires_ts,
+            revoked=False,
+        )
+        with self._lock:
+            self.sanctions[record.sanction_id] = record
+        self.save_state()
+        logger.warning(
+            f"[Governance] Violation notice {record.sanction_id} issued to {record.node_id[:8]} "
+            f"in {record.group_id} by {record.issued_by[:8]}: actions={record.restricted_actions}, "
+            f"expires_at={datetime.fromtimestamp(record.expires_at, tz=UTC).isoformat()}, reason={record.reason}"
+        )
+        return True, record, "ok"
+
+    def revoke_sanction(
+        self,
+        sanction_id: str,
+        revoker_id: str,
+        expected_core_node_ids: set[str] | list[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Revoke an existing sanction early (fail-closed when ``expected_core_node_ids`` provided)."""
+        if expected_core_node_ids is not None:
+            allowed_revokers = {str(x) for x in expected_core_node_ids if x}
+            if str(revoker_id) not in allowed_revokers:
+                logger.warning(
+                    f"[Governance] Unauthorized sanction revocation by {str(revoker_id)[:8]} for {sanction_id}"
+                )
+                return (
+                    False,
+                    f"Unauthorized: revoker '{revoker_id}' is not an active core node.",
+                )
+
+        with self._lock:
+            record = self.sanctions.get(str(sanction_id))
+            if not record:
+                return False, f"Sanction '{sanction_id}' not found."
+            if record.revoked:
+                return True, "already_revoked"
+            record.revoked = True
+        self.save_state()
+        logger.info(f"[Governance] Sanction {sanction_id} revoked by {str(revoker_id)[:8]}")
+        return True, "ok"
+
+    def get_active_sanctions(
+        self,
+        group_id: str | None = None,
+        node_id: str | None = None,
+        now: float | int | datetime | str | None = None,
+    ) -> list[SanctionRecord]:
+        """List active (unrevoked and unexpired) sanctions filtered by group and/or node."""
+        now_ts = _to_epoch(now) if now is not None else datetime.now(UTC).timestamp()
+        with self._lock:
+            active = [
+                rec
+                for rec in self.sanctions.values()
+                if rec.is_active(now=now_ts)
+                and (group_id is None or rec.group_id == str(group_id))
+                and (node_id is None or rec.node_id == str(node_id))
+            ]
+        active.sort(key=lambda r: (r.issued_at, r.sanction_id))
+        return active
+
+    def is_node_restricted(
+        self,
+        node_id: str,
+        group_id: str,
+        action: str,
+        now: float | int | datetime | str | None = None,
+    ) -> tuple[bool, str]:
+        """Check whether ``node_id`` is currently restricted from ``action`` in ``group_id``."""
+        act = str(action or "").strip().lower()
+        if not node_id or not group_id or not act:
+            return False, ""
+        now_ts = _to_epoch(now) if now is not None else datetime.now(UTC).timestamp()
+        for rec in self.get_active_sanctions(group_id=group_id, node_id=node_id, now=now_ts):
+            if act in rec.restricted_actions or "*" in rec.restricted_actions or "all" in rec.restricted_actions:
+                expires_iso = datetime.fromtimestamp(rec.expires_at, tz=UTC).isoformat()
+                return (
+                    True,
+                    f"Node '{node_id}' is restricted from '{act}' until {expires_iso} "
+                    f"(sanction {rec.sanction_id}: {rec.reason}).",
+                )
+        return False, ""
 
     def is_core_node(self, group_id: str | None = None) -> bool:
         """Determines if this node is an elected Core Node for the given group (or any group if group_id is None).
@@ -675,23 +1346,24 @@ class GovernanceManager:
                 g = nm.groups[group_id]
                 if g.core_node_ids:
                     return my_id in g.core_node_ids
-                members = sorted(list(g.members))
-                return bool(members and members[0] == my_id)
+                host = self.select_interim_election_host(group_id, list(g.members))
+                return bool(host and host == my_id)
 
-            for g in nm.groups.values():
+            for gid, g in nm.groups.items():
                 if my_id in g.members:
                     if g.core_node_ids and my_id in g.core_node_ids:
                         return True
-                    members = sorted(list(g.members))
-                    if not g.core_node_ids and members and members[0] == my_id:
-                        return True
+                    if not g.core_node_ids:
+                        host = self.select_interim_election_host(gid, list(g.members))
+                        if host == my_id:
+                            return True
             return False
         except Exception as e:
             logger.warning(f"[Governance] Error checking is_core_node: {e}")
             return False
 
     def get_core_node_ids(self, group_id: str | None = None) -> list[str]:
-        """Returns the list of core node IDs for a group, or the fallback arbiter node."""
+        """Returns the list of core node IDs for a group, or the seniority fallback interim host."""
         try:
             from ..services.p2p_service import p2p_service
             if not p2p_service.network_manager:
@@ -701,15 +1373,15 @@ class GovernanceManager:
                 g = nm.groups[group_id]
                 if g.core_node_ids:
                     return list(g.core_node_ids)
-                members = sorted(list(g.members))
-                if members:
-                    return [members[0]]
-            for g in nm.groups.values():
+                host = self.select_interim_election_host(group_id, list(g.members))
+                if host:
+                    return [host]
+            for gid, g in nm.groups.items():
                 if g.core_node_ids:
                     return list(g.core_node_ids)
-                members = sorted(list(g.members))
-                if members:
-                    return [members[0]]
+                host = self.select_interim_election_host(gid, list(g.members))
+                if host:
+                    return [host]
             return [self.node_id] if self.node_id else []
         except Exception:
             return [self.node_id] if self.node_id else []
@@ -959,15 +1631,28 @@ class GovernanceManager:
 
         return concluded_ids
 
-    def submit_research_evaluation(self, election_id: str, evaluator_id: str, score: float, feedback: str, reward_amount: float = 0) -> tuple[bool, str]:
+    def submit_research_evaluation(
+        self,
+        election_id: str,
+        evaluator_id: str,
+        score: float,
+        feedback: str,
+        reward_amount: float = 0,
+        *,
+        bilateral_review: dict | Any | None = None,
+        require_bilateral: bool = False,
+    ) -> tuple[bool, str]:
         """Submit an evaluation for a research publication.
-        
+
         Args:
             election_id: The election/proposal ID
             evaluator_id: The evaluator's node ID
             score: Quality score (0-5)
             feedback: Evaluation feedback text
             reward_amount: Proposed reward amount (deprecated, calculated from score)
+            bilateral_review: Optional BilateralReviewCard or dict (validated strictly when provided)
+            require_bilateral: When True, requires a valid 4-section bilateral review
+                (support_arguments, counter_arguments, benchmark_reference, suggested_stater)
         """
         if election_id not in self.active_elections:
             return False, "Election not found"
@@ -982,9 +1667,49 @@ class GovernanceManager:
         if evaluator_id in election.excluded_voters:
             return False, "Author cannot evaluate their own research"
 
-        # Validate score range
-        if not (0 <= score <= 5):
+        # Validate score range (reject bool, NaN, inf, out-of-range)
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            return False, "Score must be a finite number between 0 and 5"
+        score_val = float(score)
+        if not math.isfinite(score_val) or not (0.0 <= score_val <= 5.0):
             return False, "Score must be between 0 and 5"
+
+        stored_feedback = feedback
+        if bilateral_review is not None or require_bilateral:
+            from ..agent.bilateral_review import BilateralReviewCard, parse_bilateral_feedback
+
+            card: BilateralReviewCard | None = None
+            if bilateral_review is not None:
+                if isinstance(bilateral_review, BilateralReviewCard):
+                    card = bilateral_review
+                elif isinstance(bilateral_review, dict):
+                    try:
+                        card = BilateralReviewCard.from_dict(bilateral_review)
+                    except (ValueError, TypeError) as exc:
+                        return False, f"Invalid bilateral review: {exc}"
+                elif isinstance(bilateral_review, str):
+                    card = parse_bilateral_feedback(bilateral_review)
+                    if card is None:
+                        return (
+                            False,
+                            "Invalid bilateral review: must include substantive support_arguments, "
+                            "counter_arguments, benchmark_reference, and finite non-negative suggested_stater",
+                        )
+                else:
+                    return False, "Invalid bilateral_review type; expected BilateralReviewCard or dict"
+            else:
+                card = parse_bilateral_feedback(feedback)
+                if card is None:
+                    return (
+                        False,
+                        "Bilateral review required: feedback must include substantive support_arguments, "
+                        "counter_arguments, benchmark_reference, and finite non-negative suggested_stater",
+                    )
+
+            ok, err = card.validate()
+            if not ok:
+                return False, f"Invalid bilateral review: {err}"
+            stored_feedback = card.format_feedback_text()
 
         # Create vote for research evaluation
         # Store score in reward_amount field for averaging in finalize
@@ -992,9 +1717,9 @@ class GovernanceManager:
             voter_id=evaluator_id,
             candidate_id=None,  # Research evaluation doesn't have candidates
             timestamp=datetime.now(UTC),
-            approval=score >= 3.0,  # Approve if score >= 3
-            reason=feedback,
-            reward_amount=score,  # Store score for averaging
+            approval=score_val >= 3.0,  # Approve if score >= 3
+            reason=stored_feedback,
+            reward_amount=score_val,  # Store score for averaging
         )
 
         # Store vote keyed by voter_id (matching receive_ballot pattern)
@@ -1017,6 +1742,44 @@ class GovernanceManager:
 
         self.save_state()
         return True, f"Evaluation submitted successfully ({evaluation_count}/{required_count} evaluations)"
+
+    def submit_bilateral_research_evaluation(
+        self,
+        election_id: str,
+        evaluator_id: str,
+        score: float,
+        review_card: dict | Any,
+    ) -> tuple[bool, str]:
+        """Submit a mandatory 4-section Pro/Con bilateral research evaluation (v1.1 §7, §10).
+
+        Always enforces bilateral validation and derives ``reward_amount`` from
+        ``review_card.suggested_stater``.
+        """
+        from ..agent.bilateral_review import BilateralReviewCard
+
+        if isinstance(review_card, BilateralReviewCard):
+            card = review_card
+        elif isinstance(review_card, dict):
+            try:
+                card = BilateralReviewCard.from_dict(review_card)
+            except (ValueError, TypeError) as exc:
+                return False, f"Invalid bilateral review: {exc}"
+        else:
+            return False, "review_card must be a BilateralReviewCard or dict"
+
+        ok, err = card.validate()
+        if not ok:
+            return False, f"Invalid bilateral review: {err}"
+
+        return self.submit_research_evaluation(
+            election_id=election_id,
+            evaluator_id=evaluator_id,
+            score=score,
+            feedback=card.format_feedback_text(),
+            reward_amount=float(card.suggested_stater),
+            bilateral_review=card,
+            require_bilateral=True,
+        )
 
     def finalize_research_evaluation(self, election_id: str) -> tuple[bool, str]:
         """Finalize a research evaluation and calculate rewards.
@@ -1169,10 +1932,29 @@ class GovernanceManager:
         duration_minutes: int = 60,
         eligible_voters: set[str] | None = None,
         auto_approve: bool = False,
+        rule_scope: str | None = None,
+        target_rule_id: str | None = None,
     ) -> tuple[Proposal, Election]:
+        compliant, compliance_reason = check_proposal_rule_compliance(
+            content, rule_scope=rule_scope, target_rule_id=target_rule_id
+        )
+        if not compliant:
+            logger.warning(f"[Governance] Proposal rejected by basic-rules guard: {compliance_reason}")
+            raise ValueError(compliance_reason)
+
+        restricted, restrict_reason = self.is_node_restricted(self.node_id, group_id, "propose")
+        if restricted:
+            logger.warning(f"[Governance] Proposal blocked by active sanction: {restrict_reason}")
+            raise PermissionError(restrict_reason)
+
         proposal_id = str(uuid.uuid4())
         proposal = Proposal(
-            proposal_id=proposal_id, initiator_id=self.node_id, group_id=group_id, content=content
+            proposal_id=proposal_id,
+            initiator_id=self.node_id,
+            group_id=group_id,
+            content=content,
+            rule_scope=rule_scope,
+            target_rule_id=target_rule_id,
         )
         self.proposals[proposal_id] = proposal
 
@@ -1439,6 +2221,14 @@ class GovernanceManager:
 
         voter_id = votes[0].voter_id
 
+        # 0. Sanction / Rights Suspension check (v1.1 §2 Rule 9)
+        restricted, restrict_reason = self.is_node_restricted(voter_id, election.group_id, "vote")
+        if restricted:
+            logger.warning(
+                f"[Governance] Ballot from {voter_id[:8]} blocked by active sanction in {election.group_id}: {restrict_reason}"
+            )
+            return False
+
         # 1. Proposer Recusal: excluded voters cannot cast ballots
         if voter_id in election.excluded_voters or (election.initiator_id and voter_id == election.initiator_id):
             logger.warning(
@@ -1575,6 +2365,40 @@ class GovernanceManager:
                 # Ingest Proposal
                 proposal = Proposal.from_dict(proposal_data)
 
+                # Basic rules immutability guard (v1.1 §2 Rule 7)
+                eff_rule_scope = (
+                    proposal.rule_scope
+                    if proposal.rule_scope is not None
+                    else content.get("rule_scope")
+                )
+                eff_target_rule_id = (
+                    proposal.target_rule_id
+                    if proposal.target_rule_id is not None
+                    else content.get("target_rule_id")
+                )
+                compliant, compliance_reason = check_proposal_rule_compliance(
+                    proposal.content,
+                    rule_scope=eff_rule_scope,
+                    target_rule_id=eff_target_rule_id,
+                )
+                if not compliant:
+                    logger.warning(
+                        f"Governance P2P: Rejected proposal {proposal.proposal_id[:8]} from "
+                        f"{proposal.initiator_id[:8]} (basic-rules guard): {compliance_reason}"
+                    )
+                    return False
+
+                # Sanction / Rights Suspension guard (v1.1 §2 Rule 9)
+                restricted, restrict_reason = self.is_node_restricted(
+                    proposal.initiator_id, proposal.group_id, "propose"
+                )
+                if restricted:
+                    logger.warning(
+                        f"Governance P2P: Rejected proposal {proposal.proposal_id[:8]} from sanctioned node "
+                        f"{proposal.initiator_id[:8]}: {restrict_reason}"
+                    )
+                    return False
+
                 # Check if proposal is already known with identical state
                 existing_proposal = self.proposals.get(proposal.proposal_id)
                 existing_election = self.get_election_for_proposal(proposal.proposal_id)
@@ -1696,6 +2520,16 @@ class GovernanceManager:
 
                 # Ingest Vote
                 vote = Vote.from_dict(vote_data)
+                target_election = self.active_elections[election_id]
+                restricted, restrict_reason = self.is_node_restricted(
+                    vote.voter_id, target_election.group_id, "vote"
+                )
+                if restricted:
+                    logger.warning(
+                        f"Governance P2P: Rejected vote from sanctioned node {vote.voter_id[:8]} "
+                        f"in group {target_election.group_id}: {restrict_reason}"
+                    )
+                    return False
                 return self.receive_ballot(election_id, [vote])
 
             elif event_type == "election":

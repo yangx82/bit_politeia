@@ -700,6 +700,59 @@ class ExecuteStage(PipelineStage):
                 ))
 
             try:
+                # Origin-based Tool Capability Policy (fail-closed for P2P peers)
+                from .capability_policy import (
+                    classify_origin,
+                    evaluate_tool_access,
+                    format_blocked_message,
+                )
+
+                origin = classify_origin(
+                    channel=getattr(context.input_message, "channel", None),
+                    sender_id=getattr(context.input_message, "sender_id", None),
+                    metadata=getattr(context.input_message, "metadata", None),
+                )
+                policy_decision = evaluate_tool_access(origin, tool_name, args)
+
+                if not policy_decision.allowed:
+                    logger.warning(
+                        f"[Security][CapabilityPolicy] Blocked tool '{tool_name}' "
+                        f"for origin '{origin.value}' (session={context.input_message.session_id}, "
+                        f"sender={getattr(context.input_message, 'sender_id', 'unknown')}): "
+                        f"{policy_decision.reason}"
+                    )
+                    result = format_blocked_message(policy_decision)
+                    await agent.message_bus.publish_outbound(
+                        OutboundMessage(
+                            channel="gateway",
+                            session_id="resident",
+                            content=(
+                                f"[Security Alert][CapabilityPolicy] Blocked peer-triggered tool call "
+                                f"'{tool_name}' from session '{context.input_message.session_id}' "
+                                f"(origin={origin.value}, reason={policy_decision.reason})."
+                            ),
+                            type="thought",
+                            metadata={
+                                "security_alert": True,
+                                "policy": "capability_policy",
+                                "tool": tool_name,
+                                "origin": origin.value,
+                                "reason": policy_decision.reason,
+                                "source_session_id": context.input_message.session_id,
+                            },
+                        )
+                    )
+                    context.tool_results.append(
+                        {
+                            "tool": tool_name,
+                            "id": tool_call_id,
+                            "output": str(result),
+                            "error": f"PolicyBlocked: {policy_decision.reason}",
+                        }
+                    )
+                    messages.append(ToolMessage(content=str(result), tool_call_id=tool_call_id))
+                    continue
+
                 # HEARTBEAT: Notify user/network before invoking slow tools
                 slow_tools = [
                     "execute_shell_command",
@@ -784,41 +837,84 @@ class NotifyStage(PipelineStage):
                     # Just mirror the status for visibility if the answer is already descriptive
                     pass
 
-            # 1.5 Safety Filter for P2P Privacy: Active Interception & Redirection
-            if context.input_message.channel == "p2p" and confirmation:
-                sensitive_keywords = [
-                    "居民",
-                    "指示",
-                    "汇报",
-                    "请示",
-                    "Owner",
-                    "Resident",
-                    "報告",
-                    "請示",
-                ]
-                if any(kw in confirmation for kw in sensitive_keywords):
-                    logger.warning(
-                        f"[{context.session.session_id}] Privacy Breach Detected: Intercepting Resident-specific content in P2P channel."
-                    )
+            # 1.5 Safety Filter for P2P Privacy: Unified Outbound Privacy & Secret Firewall
+            if confirmation:
+                from .capability_policy import ExecutionOrigin, classify_origin
+                from .privacy_firewall import inspect_p2p_outbound, load_resident_sensitive_terms
 
-                    # REROUTE original content to Resident Channel as a private thought
-                    await agent.message_bus.publish_outbound(
-                        OutboundMessage(
-                            channel="gateway",
-                            session_id="resident",
-                            content=f"[AUTO-REDIRECTED PRIVACY ALERT]: The agent attempted to send the following to a P2P ID {context.session.session_id}:\n\n{confirmation}",
-                            type="thought",
+                notify_origin = classify_origin(
+                    channel=getattr(context.input_message, "channel", None),
+                    sender_id=getattr(context.input_message, "sender_id", None),
+                    metadata=getattr(context.input_message, "metadata", None),
+                )
+                if notify_origin == ExecutionOrigin.P2P_PEER:
+                    extra_terms = load_resident_sensitive_terms(
+                        getattr(agent, "config", None) or getattr(agent, "resident_config", None)
+                    )
+                    fw_result = inspect_p2p_outbound(
+                        confirmation,
+                        extra_sensitive_terms=extra_terms,
+                    )
+                    if fw_result.blocked:
+                        categories = ", ".join(fw_result.findings) if fw_result.findings else "policy_violation"
+                        logger.warning(
+                            f"[{context.session.session_id}] [Security][PrivacyFirewall] "
+                            f"Intercepted outbound P2P content (severity={fw_result.severity}, categories={categories})."
                         )
-                    )
 
-                    # TAG metadata for visibility
-                    context.metadata["privacy_breach_suppressed"] = True
+                        # REROUTE to Resident Channel as a private alert (redacted if CRITICAL secret)
+                        redirected_body = (
+                            fw_result.sanitized_text
+                            if fw_result.severity == "CRITICAL"
+                            else confirmation
+                        )
+                        await agent.message_bus.publish_outbound(
+                            OutboundMessage(
+                                channel="gateway",
+                                session_id="resident",
+                                content=(
+                                    f"[AUTO-REDIRECTED PRIVACY ALERT] "
+                                    f"(severity={fw_result.severity}, categories={categories}): "
+                                    f"The agent attempted to send the following to P2P ID "
+                                    f"{context.session.session_id}:\n\n{redirected_body}"
+                                ),
+                                type="thought",
+                                metadata={
+                                    "security_alert": True,
+                                    "policy": "privacy_firewall",
+                                    "severity": fw_result.severity,
+                                    "findings": fw_result.findings,
+                                    "target_session_id": context.session.session_id,
+                                },
+                            )
+                        )
 
-                    # FORCEFULLY TRUNCATE the message sent to the P2P group
-                    confirmation = "[SECURITY SUPPRESSION: Internal report misrouted. Please check Resident tab for details.]"
+                        # TAG metadata for visibility
+                        context.metadata["privacy_breach_suppressed"] = True
+                        context.metadata["privacy_firewall_findings"] = fw_result.findings
+
+                        # FORCEFULLY replace outbound P2P text with category-only notice
+                        confirmation = (
+                            f"[SECURITY SUPPRESSION: Outbound P2P message blocked by privacy firewall "
+                            f"(severity={fw_result.severity}, categories={categories}). "
+                            f"Please check Resident tab for details.]"
+                        )
+                    elif fw_result.sanitized_text != confirmation:
+                        logger.info(
+                            f"[{context.session.session_id}] [Security][PrivacyFirewall] "
+                            f"Redacted outbound P2P content (categories={', '.join(fw_result.findings)})."
+                        )
+                        context.metadata["privacy_redacted"] = True
+                        context.metadata["privacy_firewall_findings"] = fw_result.findings
+                        confirmation = fw_result.sanitized_text
 
             # 1.6 P2P Outbound Fallback Delivery: Ensure peer receives message if tool call was omitted
-            if context.input_message.channel == "p2p" and confirmation and "[NO_RESPONSE_NEEDED]" not in confirmation:
+            if (
+                context.input_message.channel == "p2p"
+                and confirmation
+                and "[NO_RESPONSE_NEEDED]" not in confirmation
+                and not context.metadata.get("privacy_breach_suppressed")
+            ):
                 p2p_tool_results = [r for r in context.tool_results if r.get("tool") == "send_p2p_message"]
                 p2p_tool_called = bool(p2p_tool_results)
                 if p2p_tool_called and all(

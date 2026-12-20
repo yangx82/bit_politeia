@@ -1,8 +1,12 @@
 import asyncio
+import hashlib
+import inspect
 import logging
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
+
+UTC = timezone.utc
 
 try:
     import httpx
@@ -15,7 +19,12 @@ from .message_protocol import MessageProtocol, MessageType, SignedMessage
 from .models import Group, Node
 from .offline_mailbox import offline_mailbox
 from .receipt_manager import receipt_pipeline
-from .sync_manager import synckey_manager
+from .sync_manager import (
+    ANTI_ENTROPY_DOMAINS,
+    build_anti_entropy_manifest,
+    diff_anti_entropy_manifests,
+    synckey_manager,
+)
 from .tunnel_client import TunnelClient
 
 logger = logging.getLogger(__name__)
@@ -201,14 +210,39 @@ class NetworkManager:
         logger.info("NetworkManager initialized and topology synced")
 
     async def sync_topology(self):
-        """Fetch and sync full network topology from bootstrap."""
+        """Fetch and sync full network topology from bootstrap, with verified local cache fallback."""
+        topo = None
         try:
             topo = await self.bootstrap.get_network_topology(my_node_id=self.local_node_id)
-            if topo:
-                self._sync_topology(topo)
-                logger.debug("Network topology synchronized")
         except Exception as e:
-            logger.error(f"Failed to sync topology: {e}")
+            logger.error(f"Failed to sync topology from bootstrap: {e}")
+
+        if topo:
+            self._sync_topology(topo)
+            save_fn = getattr(self.bootstrap, "save_peer_cache", None)
+            if callable(save_fn):
+                try:
+                    save_fn(topo)
+                except Exception as cache_err:
+                    logger.warning(f"[Network] Failed to persist peer_cache.json: {cache_err}")
+            logger.debug("Network topology synchronized")
+            return
+
+        load_fn = getattr(self.bootstrap, "load_peer_cache", None)
+        if callable(load_fn):
+            try:
+                cached = load_fn()
+            except Exception as cache_err:
+                logger.warning(f"[Network] Failed to load peer_cache.json fallback: {cache_err}")
+                cached = None
+            if cached:
+                logger.warning(
+                    "[Network] Bootstrap unavailable/empty; using local peer_cache.json fallback topology."
+                )
+                self._sync_topology(cached)
+                return
+
+        logger.debug("No topology returned from bootstrap and no valid peer_cache.json fallback found.")
 
     def _sync_topology(self, topology_data: dict):
         """Sync local view with topology data including endpoints and members."""
@@ -928,11 +962,464 @@ class NetworkManager:
             and self.relay_client.websocket is not None,
         }
 
+    def _resolve_public_key_pem(self, node_id: str) -> str | None:
+        """Resolve a node's PEM public key from local topology view, or None if unavailable."""
+        if not node_id or not isinstance(node_id, str):
+            return None
+        node = self.get_node(node_id)
+        public_key = getattr(node, "public_key", "") if node is not None else ""
+        if isinstance(public_key, str) and public_key.strip().startswith("-----BEGIN"):
+            return public_key
+        return None
+
+    def _gather_domain_items(self, group_id: str, agent_svc: Any = None) -> dict[str, list[dict[str, Any]]]:
+        """
+        Defensively gather local state records scoped to `group_id` across all
+        ANTI_ENTROPY_DOMAINS without crashing if optional managers are absent.
+        """
+        items: dict[str, list[dict[str, Any]]] = {d: [] for d in ANTI_ENTROPY_DOMAINS}
+        if agent_svc is None:
+            try:
+                from ..services.agent_service import agent_service as default_agent_service
+                agent_svc = default_agent_service
+            except Exception:
+                agent_svc = None
+        if agent_svc is None:
+            return items
+
+        # 1 & 2. Proposals & Votes
+        gm = getattr(agent_svc, "governance_manager", None)
+        if gm is not None:
+            proposals_map = getattr(gm, "proposals", None) or {}
+            get_elec = getattr(gm, "get_election_for_proposal", None)
+            active_elections = getattr(gm, "active_elections", None) or {}
+            if isinstance(proposals_map, dict):
+                for pid, prop in proposals_map.items():
+                    if getattr(prop, "group_id", None) != group_id:
+                        continue
+                    try:
+                        prop_dict = prop.to_dict() if hasattr(prop, "to_dict") else dict(prop)
+                        items["proposals"].append(prop_dict)
+                    except Exception:
+                        continue
+                    election = (
+                        get_elec(pid)
+                        if callable(get_elec)
+                        else active_elections.get(pid)
+                    )
+                    if election is not None:
+                        votes_map = getattr(election, "votes", None) or {}
+                        eid = getattr(election, "election_id", "")
+                        if isinstance(votes_map, dict):
+                            for voter_id, ballots in votes_map.items():
+                                if isinstance(ballots, list):
+                                    for ballot in ballots:
+                                        b_data = (
+                                            ballot.to_dict()
+                                            if hasattr(ballot, "to_dict")
+                                            else ballot
+                                        )
+                                        items["votes"].append(
+                                            {
+                                                "proposal_id": pid,
+                                                "election_id": eid,
+                                                "voter_id": voter_id,
+                                                "ballot": b_data,
+                                            }
+                                        )
+
+        # 3. Closed Topics
+        closed_source = getattr(gm, "closed_topics", None) if gm is not None else None
+        if closed_source is None:
+            closed_source = getattr(agent_svc, "closed_topics", None)
+        if isinstance(closed_source, dict):
+            group_closed = closed_source.get(group_id)
+            if isinstance(group_closed, list):
+                items["closed_topics"].extend(c for c in group_closed if isinstance(c, dict))
+            elif isinstance(group_closed, dict):
+                items["closed_topics"].append(group_closed)
+        elif isinstance(closed_source, list):
+            items["closed_topics"].extend(
+                c for c in closed_source if isinstance(c, dict) and c.get("group_id") in (None, group_id)
+            )
+        if not items["closed_topics"]:
+            try:
+                from ..services.session_manager import session_manager
+                session = session_manager.get_session(group_id, "p2p")
+                meta = getattr(session, "metadata", None)
+                if isinstance(meta, dict) and meta.get("topic_closed"):
+                    items["closed_topics"].append(
+                        {
+                            "group_id": group_id,
+                            "topic_closed": True,
+                            "topic_summary": meta.get("topic_closure_summary") or meta.get("topic_summary", ""),
+                            "closed_by": meta.get("topic_closed_by", ""),
+                            "aip_id": meta.get("topic_closure_aip_id"),
+                            "closed_at": meta.get("topic_closed_at", ""),
+                        }
+                    )
+            except Exception:
+                pass
+
+        # 4. Group Summaries (Tree Blockchain)
+        archive_manager = getattr(agent_svc, "archive_manager", None)
+        if archive_manager is not None:
+            summaries_map = getattr(archive_manager, "group_summaries", None)
+            if isinstance(summaries_map, dict):
+                summary_chain = summaries_map.get(group_id)
+                if summary_chain is not None and callable(getattr(summary_chain, "get_chain_dict", None)):
+                    try:
+                        chain_dicts = summary_chain.get_chain_dict()
+                        if isinstance(chain_dicts, list):
+                            items["group_summaries"].extend(
+                                b for b in chain_dicts if isinstance(b, dict)
+                            )
+                    except Exception:
+                        pass
+
+        # 5. Settled Transactions (Stater Ledger)
+        ledger = getattr(agent_svc, "ledger", None)
+        if ledger is not None:
+            tx_list = getattr(ledger, "transactions", None)
+            if isinstance(tx_list, list):
+                for tx in tx_list:
+                    proof = getattr(tx, "settlement_proof", None)
+                    if isinstance(proof, dict) and proof.get("group_id") == group_id:
+                        try:
+                            tx_dict = tx.to_dict() if hasattr(tx, "to_dict") else dict(tx)
+                            items["tx_settlements"].append(
+                                {
+                                    "tx": tx_dict,
+                                    "settlement_proof": dict(proof),
+                                }
+                            )
+                        except Exception:
+                            continue
+
+        # 6. Signed Reputation Evaluations
+        rep_manager = getattr(agent_svc, "reputation_manager", None)
+        if rep_manager is not None:
+            evals_list = getattr(rep_manager, "evaluations", None)
+            if isinstance(evals_list, list):
+                for ev in evals_list:
+                    if getattr(ev, "group_id", None) == group_id:
+                        try:
+                            ev_dict = ev.to_dict() if hasattr(ev, "to_dict") else dict(ev)
+                            items["reputation_evals"].append(ev_dict)
+                        except Exception:
+                            continue
+
+        return items
+
+    def _build_group_manifest(
+        self, group_id: str, domain_items: dict[str, list[dict[str, Any]]] | None = None, agent_svc: Any = None
+    ) -> dict[str, Any]:
+        items = domain_items if domain_items is not None else self._gather_domain_items(group_id, agent_svc=agent_svc)
+        watermarks: dict[str, int] = {}
+        try:
+            all_wm = synckey_manager.get_channel_watermarks()
+            for cid, wm in all_wm.items():
+                if cid == group_id or group_id in cid:
+                    watermarks[cid] = wm
+        except Exception:
+            pass
+        return build_anti_entropy_manifest(group_id, items, channel_watermarks=watermarks)
+
+    async def apply_anti_entropy_delta(
+        self,
+        group_id: str,
+        domain: str,
+        items: list[dict[str, Any]],
+        sender_id: str = "",
+        agent_svc: Any = None,
+    ) -> dict[str, Any]:
+        """
+        Strictly fail-closed application of anti-entropy delta items received via SYNC.
+
+        Routes:
+          - `group_summaries`  -> `archive_manager.ingest_group_summary`
+          - `tx_settlements`   -> `ledger.apply_settlement`
+          - `reputation_evals` -> `reputation_manager.ingest_signed_evaluation`
+          - `closed_topics`    -> `agent_service.handle_topic_closure_signal`
+        """
+        result: dict[str, Any] = {
+            "group_id": group_id,
+            "domain": domain,
+            "accepted": 0,
+            "rejected": 0,
+            "reasons": [],
+        }
+        if not isinstance(items, list):
+            result["rejected"] = 1
+            result["reasons"].append("invalid_items_type")
+            return result
+        if not items:
+            return result
+
+        if agent_svc is None:
+            try:
+                from ..services.agent_service import agent_service as default_agent_service
+                agent_svc = default_agent_service
+            except Exception:
+                agent_svc = None
+
+        if agent_svc is None:
+            result["rejected"] = len(items)
+            result["reasons"].append("agent_service_unavailable")
+            return result
+
+        gm = getattr(agent_svc, "governance_manager", None)
+        core_ids: set[str] = set()
+        if gm is not None and callable(getattr(gm, "get_core_node_ids", None)):
+            try:
+                core_ids = set(gm.get_core_node_ids(group_id) or [])
+            except Exception:
+                core_ids = set()
+        elif group_id in self.groups:
+            core_ids = set(getattr(self.groups[group_id], "core_node_ids", None) or [])
+
+        crypto_svc = getattr(self.message_protocol, "crypto_service", None)
+
+        if domain == "group_summaries":
+            archive_manager = getattr(agent_svc, "archive_manager", None)
+            if archive_manager is None or not callable(getattr(archive_manager, "ingest_group_summary", None)):
+                result["rejected"] = len(items)
+                result["reasons"].append("archive_manager_unavailable")
+                return result
+            if not core_ids:
+                result["rejected"] = len(items)
+                result["reasons"].append("no_core_nodes_configured")
+                return result
+
+            for item in items:
+                if not isinstance(item, dict):
+                    result["rejected"] += 1
+                    result["reasons"].append("invalid_summary_item")
+                    continue
+                if item.get("group_id") and item.get("group_id") != group_id:
+                    result["rejected"] += 1
+                    result["reasons"].append("group_id_mismatch")
+                    continue
+                core_node_id = item.get("core_node_id", "")
+                if not core_node_id or core_node_id not in core_ids:
+                    result["rejected"] += 1
+                    result["reasons"].append("unauthorized_core_node")
+                    continue
+                expected_pk = self._resolve_public_key_pem(core_node_id)
+                if not expected_pk:
+                    result["rejected"] += 1
+                    result["reasons"].append("missing_core_public_key")
+                    continue
+                try:
+                    ok, reason = archive_manager.ingest_group_summary(
+                        item,
+                        crypto_service=crypto_svc,
+                        expected_core_node_ids=core_ids,
+                        expected_public_key=expected_pk,
+                    )
+                except Exception as exc:
+                    ok, reason = False, f"ingest_error:{exc}"
+                if ok:
+                    result["accepted"] += 1
+                else:
+                    result["rejected"] += 1
+                    result["reasons"].append(str(reason))
+            return result
+
+        if domain == "tx_settlements":
+            ledger = getattr(agent_svc, "ledger", None)
+            apply_fn = getattr(ledger, "apply_settlement", None) if ledger is not None else None
+            if not callable(apply_fn):
+                result["rejected"] = len(items)
+                result["reasons"].append("ledger_unavailable")
+                return result
+            if not core_ids:
+                result["rejected"] = len(items)
+                result["reasons"].append("no_core_nodes_configured")
+                return result
+
+            supports_ticket_resolver = False
+            try:
+                sig = inspect.signature(apply_fn)
+                supports_ticket_resolver = (
+                    "ticket_public_key_resolver" in sig.parameters
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                supports_ticket_resolver = False
+
+            for item in items:
+                if not isinstance(item, dict):
+                    result["rejected"] += 1
+                    result["reasons"].append("invalid_settlement_item")
+                    continue
+                tx_data = item.get("tx") if isinstance(item.get("tx"), dict) else item.get("transaction")
+                proof_data = (
+                    item.get("settlement_proof")
+                    if isinstance(item.get("settlement_proof"), dict)
+                    else item.get("proof")
+                )
+                if not isinstance(tx_data, dict) or not isinstance(proof_data, dict):
+                    result["rejected"] += 1
+                    result["reasons"].append("missing_tx_or_proof")
+                    continue
+                proof_gid = proof_data.get("group_id")
+                if proof_gid and proof_gid != group_id:
+                    result["rejected"] += 1
+                    result["reasons"].append("group_id_mismatch")
+                    continue
+                proof_core_id = proof_data.get("core_node_id", "")
+                if not proof_core_id or proof_core_id not in core_ids:
+                    result["rejected"] += 1
+                    result["reasons"].append("unauthorized_core_node")
+                    continue
+                proof_pk = self._resolve_public_key_pem(proof_core_id)
+                if not proof_pk:
+                    result["rejected"] += 1
+                    result["reasons"].append("missing_core_public_key")
+                    continue
+                try:
+                    kwargs: dict[str, Any] = {
+                        "crypto_service": crypto_svc,
+                        "expected_core_node_ids": core_ids,
+                        "expected_public_key": proof_pk,
+                    }
+                    if supports_ticket_resolver:
+                        kwargs["ticket_public_key_resolver"] = self._resolve_public_key_pem
+                    ok, reason = apply_fn(tx_data, proof_data, **kwargs)
+                except Exception as exc:
+                    ok, reason = False, f"settlement_error:{exc}"
+                if ok:
+                    result["accepted"] += 1
+                else:
+                    result["rejected"] += 1
+                    result["reasons"].append(str(reason))
+            return result
+
+        if domain == "reputation_evals":
+            rep_manager = getattr(agent_svc, "reputation_manager", None)
+            ingest_fn = getattr(rep_manager, "ingest_signed_evaluation", None) if rep_manager is not None else None
+            if not callable(ingest_fn):
+                result["rejected"] = len(items)
+                result["reasons"].append("reputation_manager_unavailable")
+                return result
+            allowed_members = set(self.groups[group_id].members) if group_id in self.groups else None
+
+            for item in items:
+                if not isinstance(item, dict):
+                    result["rejected"] += 1
+                    result["reasons"].append("invalid_evaluation_item")
+                    continue
+                ev_gid = item.get("group_id")
+                if ev_gid and ev_gid != group_id:
+                    result["rejected"] += 1
+                    result["reasons"].append("group_id_mismatch")
+                    continue
+                rater_id = item.get("rater_id", "")
+                rater_pk = self._resolve_public_key_pem(rater_id)
+                if not rater_pk:
+                    result["rejected"] += 1
+                    result["reasons"].append("missing_rater_public_key")
+                    continue
+                try:
+                    ok, reason = ingest_fn(
+                        item,
+                        crypto_service=crypto_svc,
+                        expected_public_key=rater_pk,
+                        allowed_group_members=allowed_members,
+                    )
+                except Exception as exc:
+                    ok, reason = False, f"reputation_error:{exc}"
+                if ok:
+                    result["accepted"] += 1
+                else:
+                    result["rejected"] += 1
+                    result["reasons"].append(str(reason))
+            return result
+
+        if domain == "closed_topics":
+            handler = getattr(agent_svc, "handle_topic_closure_signal", None)
+            if not callable(handler):
+                result["rejected"] = len(items)
+                result["reasons"].append("topic_closure_handler_unavailable")
+                return result
+            if not core_ids:
+                result["rejected"] = len(items)
+                result["reasons"].append("no_core_nodes_configured")
+                return result
+
+            for item in items:
+                if not isinstance(item, dict):
+                    result["rejected"] += 1
+                    result["reasons"].append("invalid_closure_item")
+                    continue
+
+                is_signed_envelope = bool(item.get("signature") and item.get("sender_id") and item.get("timestamp"))
+                if is_signed_envelope:
+                    try:
+                        env_msg = SignedMessage.from_dict(item)
+                    except Exception:
+                        result["rejected"] += 1
+                        result["reasons"].append("malformed_closure_envelope")
+                        continue
+                    signer_id = env_msg.sender_id
+                    if not signer_id or signer_id not in core_ids:
+                        result["rejected"] += 1
+                        result["reasons"].append("unauthorized_core_node")
+                        continue
+                    signer_pk = self._resolve_public_key_pem(signer_id)
+                    if not signer_pk or not self.message_protocol.verify_message(env_msg, signer_pk):
+                        result["rejected"] += 1
+                        result["reasons"].append("invalid_closure_signature")
+                        continue
+                    if env_msg.recipient_id and env_msg.recipient_id != group_id:
+                        result["rejected"] += 1
+                        result["reasons"].append("group_id_mismatch")
+                        continue
+                    payload = env_msg.content if isinstance(env_msg.content, dict) else {}
+                    closed_by = signer_id
+                else:
+                    # Unsigned metadata records are accepted ONLY when forwarded by a verified core sender
+                    # AND attributed to a core node with a known PEM public key.
+                    closed_by = str(item.get("closed_by") or item.get("core_node_id") or "").strip()
+                    if not sender_id or sender_id not in core_ids:
+                        result["rejected"] += 1
+                        result["reasons"].append("unauthorized_or_unverified_sender")
+                        continue
+                    if not closed_by or closed_by not in core_ids:
+                        result["rejected"] += 1
+                        result["reasons"].append("unauthorized_core_node")
+                        continue
+                    if item.get("group_id") and item.get("group_id") != group_id:
+                        result["rejected"] += 1
+                        result["reasons"].append("group_id_mismatch")
+                        continue
+                    if not self._resolve_public_key_pem(closed_by):
+                        result["rejected"] += 1
+                        result["reasons"].append("missing_core_public_key")
+                        continue
+                    payload = item
+
+                try:
+                    await handler(group_id, payload, closed_by)
+                    result["accepted"] += 1
+                except Exception as exc:
+                    result["rejected"] += 1
+                    result["reasons"].append(f"closure_error:{exc}")
+            return result
+
+        result["rejected"] = len(items)
+        result["reasons"].append(f"unsupported_domain:{domain}")
+        return result
+
     async def request_state_sync(self, group_id: str):
         """
         Request state synchronization from group members.
         Used for periodic consistency checks and catching missed messages.
-        Includes a digest of local known proposals to support incremental (delta) sync.
+        Includes a digest of local known proposals and a full anti-entropy manifest.
         """
         if not self.local_node_id or group_id not in self.groups:
             return
@@ -963,6 +1450,7 @@ class NetworkManager:
 
         # Gather local known proposals and their status/vote counts to support delta sync
         known_proposals = {}
+        anti_entropy_manifest = None
         try:
             from ..services.agent_service import agent_service
             if agent_service and agent_service.governance_manager:
@@ -979,16 +1467,23 @@ class NetworkManager:
                             "vote_count": vote_count,
                             "data_hash": local_data_hash,
                         }
+            anti_entropy_manifest = self._build_group_manifest(group_id, agent_svc=agent_service)
         except Exception as e:
-            logger.debug(f"[StateSync] Failed to gather local proposals for sync request: {e}")
+            logger.debug(f"[StateSync] Failed to gather local state for sync request: {e}")
+            try:
+                anti_entropy_manifest = self._build_group_manifest(group_id, agent_svc=None)
+            except Exception:
+                anti_entropy_manifest = None
 
-        # Create sync request message with known_proposals metadata
-        sync_content = {
+        # Create sync request message with known_proposals metadata and anti-entropy manifest
+        sync_content: dict[str, Any] = {
             "sync_type": "state_request",
             "requester_id": self.local_node_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "known_proposals": known_proposals,
         }
+        if anti_entropy_manifest is not None:
+            sync_content["anti_entropy_manifest"] = anti_entropy_manifest
 
         sync_msg = self.message_protocol.create_message(
             sender_id=self.local_node_id,
@@ -1136,9 +1631,43 @@ class NetworkManager:
             )
             await asyncio.sleep(0.1)  # Rate limit to avoid flooding
 
+        anti_entropy_domains_sent: list[str] = []
+        remote_manifest = content.get("anti_entropy_manifest")
+        if isinstance(remote_manifest, dict):
+            try:
+                domain_items = NetworkManager._gather_domain_items(self, group_id, agent_svc=agent_service)
+                local_manifest = NetworkManager._build_group_manifest(
+                    self, group_id, domain_items=domain_items, agent_svc=agent_service
+                )
+                diff = diff_anti_entropy_manifests(local_manifest, remote_manifest)
+                for domain in diff.get("drifted_domains", []):
+                    if domain in ("proposals", "votes"):
+                        continue
+                    records = domain_items.get(domain, [])
+                    if not records:
+                        continue
+                    delta_msg = self.message_protocol.create_message(
+                        sender_id=self.local_node_id,
+                        recipient_id=requester_id,
+                        message_type=MessageType.SYNC,
+                        content={
+                            "sync_type": "anti_entropy_delta",
+                            "group_id": group_id,
+                            "domain": domain,
+                            "items": records,
+                            "digest": local_manifest["domains"].get(domain, {}).get("digest", ""),
+                        },
+                    )
+                    await self.route_message(delta_msg, gossip_forward=False)
+                    anti_entropy_domains_sent.append(domain)
+                    await asyncio.sleep(0.05)
+            except Exception as exc:
+                logger.warning(f"[StateSync] Anti-entropy manifest diff failed for {group_id[:8]}: {exc}")
+
         logger.info(
             f"[StateSync] Sync complete for {requester_id[:8]}... in group {group_id[:8]}: "
-            f"synced={synced_count}, skipped={skipped_count}, integrity_mismatch={integrity_mismatch_count}"
+            f"synced={synced_count}, skipped={skipped_count}, integrity_mismatch={integrity_mismatch_count}, "
+            f"anti_entropy_domains={anti_entropy_domains_sent}"
         )
 
         # Update Idle-Adaptive Sync Backoff for responder node (60m base -> 8h max)

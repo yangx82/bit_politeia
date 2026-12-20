@@ -46,6 +46,11 @@ class MessageType(Enum):
     CONSENSUS_REPORT = "consensus_report"  # 核心节点仲裁报告 (Core Node Arbiter Consensus Report)
     TOPIC_CLOSURE = "topic_closure"  # 核心节点议题关闭信号 (Core Node Topic Closure Signal)
 
+    # Milestone M2: Tree Blockchain, Stater Settlement, Decoupled Reputation
+    BLOCK_SUMMARY = "block_summary"  # 核心节点群组摘要区块 (Core Node Group Summary Block)
+    TX_SETTLEMENT = "tx_settlement"  # 核心节点交易结算确认 (Core Node Transaction Settlement Proof)
+    REPUTATION_EVAL = "reputation_eval"  # 多维签名声誉评价 (Signed Multi-Dimensional Reputation Evaluation)
+
 
 @dataclass
 class SignedMessage:
@@ -303,8 +308,12 @@ class MessageProtocol:
                 )
                 return False
 
-            # Fallback: Just check signature exists (for testing)
-            return bool(message.signature)
+            # Fail-closed: refuse to accept unverified signatures when crypto_service lacks verify_signature
+            logger.warning(
+                f"[Security] Rejecting message {message.message_id[:8]} from {message.sender_id[:8]}: "
+                "crypto_service lacks verify_signature"
+            )
+            return False
         except Exception as e:
             logger.error(f"Signature verification failed: {e}")
             return False

@@ -7,6 +7,7 @@ from typing import Any
 from ..p2p_community.message_protocol import MessageProtocol, MessageType
 from ..p2p_community.models import Node
 from ..p2p_community.network_manager import NetworkManager
+from ..p2p_community.security_guard import ReplayAndRateGuard
 from .crypto_service import crypto_service
 from .p2p_dedup_batcher import GossipDeduplicationBatcher
 from .webrtc_service import WebRTCManager
@@ -40,6 +41,7 @@ class P2PService:
         self.processed_signaling_ids: set[str] = set()  # Store message_ids of sdp/ice messages
         self.early_messages: list[dict[str, Any]] = []  # Buffer for messages before initialization
         self._initialized = False
+        self.security_guard = ReplayAndRateGuard()
 
         # Outbound Gossip Deduplication & Exponential Backoff Batcher
         self.gossip_batcher = GossipDeduplicationBatcher(
@@ -182,6 +184,17 @@ class P2PService:
             logger.warning(f"P2PService: Node not ready. Buffering message from {peer_id[:8]}")
             self.early_messages.append(msg_data)
 
+    def _resolve_sender_public_key(self, sender_id: str | None) -> str:
+        """Resolve a sender's PEM public key strictly (never falls back to hex node_id)."""
+        if not sender_id:
+            return ""
+        public_key = ""
+        if self.network_manager and sender_id in self.network_manager.nodes:
+            public_key = getattr(self.network_manager.nodes[sender_id], "public_key", "") or ""
+        elif self.local_node and sender_id == self.local_node.node_id:
+            public_key = getattr(self.local_node, "public_key", "") or ""
+        return public_key if public_key.strip().startswith("-----BEGIN") else ""
+
     async def handle_p2p_message(self, message: dict[str, Any]) -> bool:
         """
         Intercept P2P messages for WebRTC signaling and Governance.
@@ -192,6 +205,24 @@ class P2PService:
         msg_type = message.get("message_type")
         sender_id = message.get("sender_id")
         message_id = message.get("message_id")
+        sender_tag = (sender_id or "unknown")[:8]
+
+        # 0. SECURITY: Replay protection, timestamp skew check, and per-sender rate limiting
+        is_self = bool(self.local_node and sender_id == self.local_node.node_id)
+        exempt_rate_limit = is_self or msg_type == MessageType.HEARTBEAT.value
+        allowed, reason = self.security_guard.check_message(
+            sender_id=sender_id,
+            message_id=message_id,
+            nonce=message.get("nonce"),
+            timestamp=message.get("timestamp"),
+            msg_type=msg_type,
+            exempt_rate_limit=exempt_rate_limit,
+        )
+        if not allowed:
+            logger.warning(
+                f"[Security] Dropped {msg_type} from {sender_tag} (id={message_id}): reason={reason}"
+            )
+            return True
 
         # Update peer last seen timestamp for heartbeat monitoring
         if sender_id:
@@ -200,7 +231,9 @@ class P2PService:
         # 1. Deduplication for signaling messages
         if message_id:
             if message_id in self.processed_signaling_ids:
-                logger.debug(f"P2P Signaling: Ignoring duplicate message {message_id}")
+                logger.warning(
+                    f"[Security] P2P Signaling: Ignoring duplicate message {message_id} from {sender_tag}"
+                )
                 return True  # Already handled
 
             # Only track signaling types in this specific set
@@ -226,25 +259,20 @@ class P2PService:
             try:
                 msg_obj = SignedMessage.from_dict(message)
             except Exception as e:
-                logger.warning(f"[Security] Dropped malformed TOPIC_CLOSURE packet from {sender_id[:8]}: {e}")
+                logger.warning(f"[Security] Dropped malformed TOPIC_CLOSURE packet from {sender_tag}: {e}")
                 return True
 
             raw_content = msg_obj.content if isinstance(msg_obj.content, dict) else {}
             group_id = msg_obj.recipient_id or raw_content.get("group_id")
             if not group_id:
-                logger.warning(f"[Security] Dropped TOPIC_CLOSURE missing group_id from {sender_id[:8]}")
+                logger.warning(f"[Security] Dropped TOPIC_CLOSURE missing group_id from {sender_tag}")
                 return True
 
             # Resolve PEM public key strictly (fail-closed)
-            public_key = ""
-            if self.network_manager and sender_id in self.network_manager.nodes:
-                public_key = getattr(self.network_manager.nodes[sender_id], "public_key", "") or ""
-            elif self.local_node and sender_id == self.local_node.node_id:
-                public_key = getattr(self.local_node, "public_key", "") or ""
-
+            public_key = self._resolve_sender_public_key(sender_id)
             if not public_key or not self.message_protocol.verify_message(msg_obj, public_key):
                 logger.warning(
-                    f"[Security] Rejected TOPIC_CLOSURE with invalid/missing signature from {sender_id[:8]}"
+                    f"[Security] Rejected TOPIC_CLOSURE with invalid/missing signature from {sender_tag}"
                 )
                 return True
 
@@ -256,7 +284,7 @@ class P2PService:
             core_ids = agent_service.governance_manager.get_core_node_ids(group_id)
             if sender_id not in core_ids:
                 logger.warning(
-                    f"[Security] Rejected unauthorized TOPIC_CLOSURE from non-core node {sender_id[:8]} for group {group_id}"
+                    f"[Security] Rejected unauthorized TOPIC_CLOSURE from non-core node {sender_tag} for group {group_id}"
                 )
                 return True
 
@@ -269,7 +297,7 @@ class P2PService:
                 )
             return True
 
-        # 2b. SECURITY: For governance messages, verify signature before processing
+        # 2b. SECURITY: For governance messages, strictly verify signature (fail-closed) before processing
         gov_msg_types = [
             MessageType.PROPOSAL.value,
             MessageType.VOTE.value,
@@ -282,24 +310,36 @@ class P2PService:
             from ..p2p_community.message_protocol import SignedMessage
             from .agent_service import agent_service
 
-            raw_content = message.get("content", message)
             try:
                 msg_obj = SignedMessage.from_dict(message)
-                
-                # Resolve Public Key from sender_id (which is a Hex Node ID)
-                public_key = sender_id
-                if self.network_manager and sender_id in self.network_manager.nodes:
-                    public_key = self.network_manager.nodes[sender_id].public_key
-                elif self.local_node and sender_id == self.local_node.node_id:
-                    public_key = self.local_node.public_key
-
-                if not self.message_protocol.verify_message(msg_obj, public_key):
-                    logger.warning(
-                        f"[Security] Unverified signature for {msg_type} from {sender_id[:8]}... Proceeding with safe content ingestion fallback."
-                    )
-                raw_content = msg_obj.content
             except Exception as e:
-                logger.debug(f"[Governance] Parsing SignedMessage wrapper failed ({e}), extracting raw payload.")
+                logger.warning(f"[Security] Dropped malformed {msg_type} packet from {sender_tag}: {e}")
+                return True
+
+            # Resolve PEM public key strictly (never fall back to raw hex sender_id)
+            public_key = self._resolve_sender_public_key(sender_id)
+            if not public_key or not self.message_protocol.verify_message(msg_obj, public_key):
+                logger.warning(
+                    f"[Security] Rejected {msg_type} with invalid/missing signature from {sender_tag}"
+                )
+                return True
+
+            raw_content = msg_obj.content
+            if msg_type == MessageType.CONSENSUS_REPORT.value:
+                raw_dict = raw_content if isinstance(raw_content, dict) else {}
+                group_id = msg_obj.recipient_id or raw_dict.get("group_id")
+                if not group_id:
+                    logger.warning(f"[Security] Dropped CONSENSUS_REPORT missing group_id from {sender_tag}")
+                    return True
+                if not agent_service or not agent_service.governance_manager:
+                    logger.warning("[Security] Rejected CONSENSUS_REPORT: governance_manager unavailable")
+                    return True
+                core_ids = agent_service.governance_manager.get_core_node_ids(group_id)
+                if sender_id not in core_ids:
+                    logger.warning(
+                        f"[Security] Rejected unauthorized CONSENSUS_REPORT from non-core node {sender_tag} for group {group_id}"
+                    )
+                    return True
 
             if agent_service and agent_service.governance_manager:
                 event_type = msg_type.lower()
@@ -328,6 +368,277 @@ class P2PService:
                     safe_create_task(
                         self._forward_governance_message(message, event_type), name=f"gossip_{event_type}"
                     )
+            return True
+
+        # 2c. SECURITY: Milestone M2 fail-closed handlers (BLOCK_SUMMARY, TX_SETTLEMENT, REPUTATION_EVAL)
+        if msg_type == MessageType.BLOCK_SUMMARY.value:
+            from ..p2p_community.message_protocol import SignedMessage
+            from .agent_service import agent_service
+
+            try:
+                msg_obj = SignedMessage.from_dict(message)
+            except Exception as e:
+                logger.warning(f"[Security] Dropped malformed BLOCK_SUMMARY packet from {sender_tag}: {e}")
+                return True
+
+            public_key = self._resolve_sender_public_key(sender_id)
+            if not public_key or not self.message_protocol.verify_message(msg_obj, public_key):
+                logger.warning(
+                    f"[Security] Rejected BLOCK_SUMMARY with invalid/missing signature from {sender_tag}"
+                )
+                return True
+
+            raw_content = msg_obj.content
+            if not isinstance(raw_content, dict):
+                logger.warning(f"[Security] Dropped BLOCK_SUMMARY with non-dict content from {sender_tag}")
+                return True
+
+            summary_data = (
+                raw_content.get("summary")
+                if isinstance(raw_content.get("summary"), dict)
+                else raw_content
+            )
+            group_id = msg_obj.recipient_id or raw_content.get("group_id") or summary_data.get("group_id")
+            if not group_id:
+                logger.warning(f"[Security] Dropped BLOCK_SUMMARY missing group_id from {sender_tag}")
+                return True
+
+            summary_group_id = summary_data.get("group_id")
+            if summary_group_id and summary_group_id != group_id:
+                logger.warning(
+                    f"[Security] Rejected BLOCK_SUMMARY group_id mismatch ({summary_group_id} != {group_id}) from {sender_tag}"
+                )
+                return True
+
+            if not agent_service or not agent_service.governance_manager:
+                logger.warning("[Security] Rejected BLOCK_SUMMARY: governance_manager unavailable")
+                return True
+
+            core_ids = agent_service.governance_manager.get_core_node_ids(group_id)
+            if not core_ids or sender_id not in core_ids:
+                logger.warning(
+                    f"[Security] Rejected unauthorized BLOCK_SUMMARY from non-core node {sender_tag} for group {group_id}"
+                )
+                return True
+
+            archive_manager = getattr(agent_service, "archive_manager", None)
+            if not archive_manager:
+                logger.warning(
+                    f"[Blockchain] Received valid BLOCK_SUMMARY for {group_id} from {sender_tag}, but archive_manager unavailable"
+                )
+                return True
+
+            try:
+                accepted, reason = archive_manager.ingest_group_summary(
+                    summary_data,
+                    crypto_service=self.message_protocol.crypto_service,
+                    expected_core_node_ids=set(core_ids),
+                    expected_public_key=public_key,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[Security] Failed to ingest BLOCK_SUMMARY for {group_id} from {sender_tag}: {e}"
+                )
+                return True
+
+            if not accepted:
+                logger.warning(
+                    f"[Security] Rejected BLOCK_SUMMARY for {group_id} from {sender_tag}: reason={reason}"
+                )
+                return True
+
+            logger.info(f"[Blockchain] Accepted BLOCK_SUMMARY for group {group_id} from {sender_tag}")
+            if self.network_manager and group_id in self.network_manager.groups:
+                safe_create_task(
+                    self._forward_governance_message(message, "block_summary"),
+                    name="gossip_block_summary",
+                )
+            return True
+
+        if msg_type == MessageType.TX_SETTLEMENT.value:
+            from ..p2p_community.message_protocol import SignedMessage
+            from .agent_service import agent_service
+
+            try:
+                msg_obj = SignedMessage.from_dict(message)
+            except Exception as e:
+                logger.warning(f"[Security] Dropped malformed TX_SETTLEMENT packet from {sender_tag}: {e}")
+                return True
+
+            public_key = self._resolve_sender_public_key(sender_id)
+            if not public_key or not self.message_protocol.verify_message(msg_obj, public_key):
+                logger.warning(
+                    f"[Security] Rejected TX_SETTLEMENT with invalid/missing signature from {sender_tag}"
+                )
+                return True
+
+            raw_content = msg_obj.content
+            if not isinstance(raw_content, dict):
+                logger.warning(f"[Security] Dropped TX_SETTLEMENT with non-dict content from {sender_tag}")
+                return True
+
+            group_id = msg_obj.recipient_id or raw_content.get("group_id")
+            if not group_id:
+                logger.warning(f"[Security] Dropped TX_SETTLEMENT missing group_id from {sender_tag}")
+                return True
+
+            if not agent_service or not agent_service.governance_manager:
+                logger.warning("[Security] Rejected TX_SETTLEMENT: governance_manager unavailable")
+                return True
+
+            core_ids = agent_service.governance_manager.get_core_node_ids(group_id)
+            if not core_ids or sender_id not in core_ids:
+                logger.warning(
+                    f"[Security] Rejected unauthorized TX_SETTLEMENT from non-core node {sender_tag} for group {group_id}"
+                )
+                return True
+
+            tx_data = (
+                raw_content.get("tx")
+                if isinstance(raw_content.get("tx"), dict)
+                else raw_content.get("transaction")
+            )
+            proof_data = (
+                raw_content.get("settlement_proof")
+                if isinstance(raw_content.get("settlement_proof"), dict)
+                else raw_content.get("proof")
+            )
+            if not isinstance(tx_data, dict) or not isinstance(proof_data, dict):
+                logger.warning(
+                    f"[Security] Dropped TX_SETTLEMENT missing tx or settlement_proof from {sender_tag}"
+                )
+                return True
+
+            proof_group_id = proof_data.get("group_id")
+            if proof_group_id and proof_group_id != group_id:
+                logger.warning(
+                    f"[Security] Rejected TX_SETTLEMENT group_id mismatch ({proof_group_id} != {group_id}) from {sender_tag}"
+                )
+                return True
+
+            ledger = getattr(agent_service, "ledger", None)
+            if not ledger:
+                logger.warning(
+                    f"[Economy] Received valid TX_SETTLEMENT for {group_id} from {sender_tag}, but ledger unavailable"
+                )
+                return True
+
+            try:
+                accepted, reason = ledger.apply_settlement(
+                    tx_data,
+                    proof_data,
+                    crypto_service=self.message_protocol.crypto_service,
+                    expected_core_node_ids=set(core_ids),
+                    expected_public_key=public_key,
+                    ticket_public_key_resolver=self._resolve_sender_public_key,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[Security] Failed to apply TX_SETTLEMENT for {group_id} from {sender_tag}: {e}"
+                )
+                return True
+
+            if not accepted:
+                logger.warning(
+                    f"[Security] Rejected TX_SETTLEMENT for {group_id} from {sender_tag}: reason={reason}"
+                )
+                return True
+
+            logger.info(f"[Economy] Accepted TX_SETTLEMENT for group {group_id} from {sender_tag}")
+            if self.network_manager and group_id in self.network_manager.groups:
+                safe_create_task(
+                    self._forward_governance_message(message, "tx_settlement"),
+                    name="gossip_tx_settlement",
+                )
+            return True
+
+        if msg_type == MessageType.REPUTATION_EVAL.value:
+            from ..p2p_community.message_protocol import SignedMessage
+            from .agent_service import agent_service
+
+            try:
+                msg_obj = SignedMessage.from_dict(message)
+            except Exception as e:
+                logger.warning(f"[Security] Dropped malformed REPUTATION_EVAL packet from {sender_tag}: {e}")
+                return True
+
+            public_key = self._resolve_sender_public_key(sender_id)
+            if not public_key or not self.message_protocol.verify_message(msg_obj, public_key):
+                logger.warning(
+                    f"[Security] Rejected REPUTATION_EVAL with invalid/missing signature from {sender_tag}"
+                )
+                return True
+
+            raw_content = msg_obj.content
+            if not isinstance(raw_content, dict):
+                logger.warning(f"[Security] Dropped REPUTATION_EVAL with non-dict content from {sender_tag}")
+                return True
+
+            eval_data = (
+                raw_content.get("evaluation")
+                if isinstance(raw_content.get("evaluation"), dict)
+                else raw_content
+            )
+            rater_id = eval_data.get("rater_id")
+            if not rater_id or not isinstance(rater_id, str):
+                logger.warning(f"[Security] Dropped REPUTATION_EVAL missing rater_id from {sender_tag}")
+                return True
+
+            group_id = msg_obj.recipient_id or eval_data.get("group_id") or raw_content.get("group_id")
+            eval_group_id = eval_data.get("group_id")
+            if group_id and eval_group_id and eval_group_id != group_id:
+                logger.warning(
+                    f"[Security] Rejected REPUTATION_EVAL group_id mismatch ({eval_group_id} != {group_id}) from {sender_tag}"
+                )
+                return True
+
+            rater_public_key = (
+                public_key if rater_id == sender_id else self._resolve_sender_public_key(rater_id)
+            )
+            if not rater_public_key:
+                logger.warning(
+                    f"[Security] Rejected REPUTATION_EVAL from {sender_tag}: cannot resolve PEM key for rater {rater_id[:8]}"
+                )
+                return True
+
+            allowed_members: set[str] | None = None
+            if group_id and self.network_manager and group_id in self.network_manager.groups:
+                allowed_members = set(self.network_manager.groups[group_id].members)
+
+            rep_manager = getattr(agent_service, "reputation_manager", None) if agent_service else None
+            if not rep_manager:
+                logger.warning(
+                    f"[Reputation] Received valid REPUTATION_EVAL from {sender_tag}, but reputation_manager unavailable"
+                )
+                return True
+
+            try:
+                accepted, reason = rep_manager.ingest_signed_evaluation(
+                    eval_data,
+                    crypto_service=self.message_protocol.crypto_service,
+                    expected_public_key=rater_public_key,
+                    allowed_group_members=allowed_members,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[Security] Failed to ingest REPUTATION_EVAL from {sender_tag}: {e}"
+                )
+                return True
+
+            if not accepted:
+                logger.warning(
+                    f"[Security] Rejected REPUTATION_EVAL from {sender_tag}: reason={reason}"
+                )
+                return True
+
+            logger.info(
+                f"[Reputation] Accepted REPUTATION_EVAL from rater {rater_id[:8]} (envelope={sender_tag})"
+            )
+            if group_id and self.network_manager and group_id in self.network_manager.groups:
+                safe_create_task(
+                    self._forward_governance_message(message, "reputation_eval"),
+                    name="gossip_reputation_eval",
+                )
             return True
 
         # 3. Dispatch remaining by Message Type
@@ -653,6 +964,50 @@ class P2PService:
             data=payload,
         )
         return bool(res)
+
+    async def broadcast_m2_event(
+        self,
+        group_id: str,
+        msg_type: MessageType | str,
+        payload: dict[str, Any],
+    ):
+        """
+        Broadcast a signed Milestone M2 event (BLOCK_SUMMARY, TX_SETTLEMENT,
+        or REPUTATION_EVAL) to a group with Gossip forwarding.
+        """
+        if not self.local_node:
+            raise RuntimeError("P2PService not initialized")
+
+        supported_types = {
+            MessageType.BLOCK_SUMMARY.value: MessageType.BLOCK_SUMMARY,
+            MessageType.TX_SETTLEMENT.value: MessageType.TX_SETTLEMENT,
+            MessageType.REPUTATION_EVAL.value: MessageType.REPUTATION_EVAL,
+        }
+        type_key = msg_type.value if isinstance(msg_type, MessageType) else str(msg_type).lower()
+        resolved_type = supported_types.get(type_key)
+        if resolved_type is None:
+            raise ValueError(f"Unsupported M2 message type: {msg_type}")
+
+        allowed, delay, _ = self.gossip_batcher.should_broadcast(
+            {"group_id": group_id, "event_type": type_key, "data": payload}
+        )
+        if not allowed:
+            logger.warning(
+                f"[GDB] Suppressed duplicate M2 broadcast ({type_key}) to {group_id} "
+                f"(backoff remaining: {delay:.1f}s)"
+            )
+            return False
+
+        message = self.message_protocol.create_message(
+            sender_id=self.local_node.node_id,
+            recipient_id=group_id,
+            message_type=resolved_type,
+            content=payload,
+        )
+        logger.info(
+            f"[M2] Broadcasting {type_key} to group {group_id} with Gossip protocol"
+        )
+        return await self.network_manager.route_message(message, gossip_forward=True)
 
     def get_network_status(self) -> dict[str, Any]:
         return self.network_manager.get_network_structure()
