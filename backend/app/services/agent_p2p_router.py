@@ -483,6 +483,7 @@ class AgentP2PRouter:
                 pure_ack_checker=self.is_pure_acknowledgment_rules,
                 recent_messages=recent_msgs,
                 known_names=known_names,
+                session_meta=session.metadata,
             ):
                 chatter_guard.record_substantive_activity(
                     session.metadata, reason="inbound_substantive_trigger"
@@ -672,6 +673,56 @@ class AgentP2PRouter:
                 from .chatter_guard import chatter_guard
 
                 cg_session = session_manager.get_session(recipient_id, "p2p")
+                budget_ok, budget_reason = chatter_guard.check_turn_budget(
+                    cg_session.metadata,
+                    is_group=(recipient_type == "group"),
+                )
+                if not budget_ok:
+                    cg_session.metadata["pending_reply"] = None
+                    cg_session.metadata["pending_reply_at"] = None
+                    session_manager.save_session(cg_session)
+
+                    agent.history.append(
+                        Message(
+                            id=msg_id,
+                            content=text_to_check,
+                            sender="agent",
+                            timestamp=msg_timestamp,
+                            session_id=norm_target,
+                            status="suppressed",
+                            metadata={
+                                "is_p2p": True,
+                                "suppressed_by": "chatter_guard",
+                                "suppress_reason": budget_reason,
+                            },
+                        )
+                    )
+                    agent.resident_memory.log_interaction(
+                        "agent",
+                        text_to_check,
+                        msg_type=package_type,
+                        session_id=norm_target,
+                        status="suppressed",
+                        msg_id=msg_id,
+                    )
+                    await agent.message_bus.publish_outbound(
+                        OutboundMessage(
+                            channel="gateway",
+                            session_id=norm_target,
+                            content=f"🔇 [出站防刷屏拦截] 原因：{budget_reason}\n已拦截内容：{text_to_check}",
+                            type="thought",
+                        )
+                    )
+                    if recipient_type == "group":
+                        await self.maybe_auto_close_group_topic(
+                            recipient_id, reason="group_turn_budget_exceeded"
+                        )
+                    return {
+                        "success": False,
+                        "status": "suppressed_low_info",
+                        "reason": budget_reason,
+                    }
+
                 recent_msgs = self.get_recent_session_messages(norm_target, limit=6)
                 decision = await chatter_guard.evaluate_outbound(
                     session_id=recipient_id,
@@ -957,6 +1008,18 @@ class AgentP2PRouter:
             )
 
             if success_final:
+                if (
+                    not is_retry
+                    and recipient_id != "resident"
+                    and not bypass_chatter_gate
+                    and package_type == "chat"
+                    and recipient_type == "group"
+                ):
+                    from .chatter_guard import chatter_guard
+
+                    cg_session = session_manager.get_session(recipient_id, "p2p")
+                    chatter_guard.record_outbound_reply(cg_session.metadata, is_group=True)
+                    session_manager.save_session(cg_session)
                 return {"success": True, "mode": mode}
             else:
                 return {"success": False, "error": "All transport paths failed"}

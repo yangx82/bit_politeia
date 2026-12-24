@@ -15,6 +15,7 @@ Resident (owner) and external channels are completely exempt.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,6 +36,10 @@ class ChatterGuard:
     """Evaluates P2P message novelty, tracks circuit breaker state, and manages topic closure."""
 
     DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 2
+    DEFAULT_MUTE_COOLDOWN_SECONDS = 900
+    DEFAULT_GROUP_MAX_REPLIES_WINDOW = 6
+    DEFAULT_GROUP_WINDOW_SECONDS = 1800
+    MAX_TRACKED_OUTBOUND_TIMESTAMPS = 50
 
     ACTION_OR_QUESTION_INDICATORS: tuple[str, ...] = (
         "?",
@@ -61,29 +66,8 @@ class ChatterGuard:
         "请",
         "需要",
         "要求",
-        "错误",
-        "bug",
-        "fail",
-        "失败",
-        "except",
-        "warn",
         "alert",
         "警报",
-        "更新",
-        "update",
-        "check",
-        "检查",
-        "verify",
-        "验证",
-        "test",
-        "测试",
-        "执行",
-        "修复",
-        "提案",
-        "aip-",
-        "```",
-        "http://",
-        "https://",
     )
 
     # Strong triggers required so standalone "维持standby状态" is NOT falsely treated as sign-off.
@@ -264,11 +248,13 @@ class ChatterGuard:
             "consecutive_low_info": 0,
             "last_low_info_at": None,
             "muted_reason": None,
+            "muted_at": None,
             "closed_by": None,
             "closed_at": None,
             "closure_summary": None,
             "closed_aip_id": None,
             "last_auto_closure_at": None,
+            "recent_outbound_timestamps": [],
         }
         if session_meta is None:
             return dict(defaults)
@@ -278,6 +264,8 @@ class ChatterGuard:
             return session_meta["chatter_guard"]
         for k, v in defaults.items():
             existing.setdefault(k, v)
+        if not isinstance(existing.get("recent_outbound_timestamps"), list):
+            existing["recent_outbound_timestamps"] = []
         return existing
 
     @classmethod
@@ -293,14 +281,137 @@ class ChatterGuard:
         """
         st = cls.get_state(session_meta)
         prev_state = st.get("state", "open")
+        now_iso = datetime.now(UTC).isoformat()
         st["consecutive_low_info"] = int(st.get("consecutive_low_info", 0)) + 1
-        st["last_low_info_at"] = datetime.now(UTC).isoformat()
+        st["last_low_info_at"] = now_iso
 
         if prev_state == "open" and st["consecutive_low_info"] >= max(1, int(threshold)):
             st["state"] = "muted"
             st["muted_reason"] = "consecutive_low_info_threshold"
+            st["muted_at"] = now_iso
             return True, True
         return False, False
+
+    @classmethod
+    def check_turn_budget(
+        cls,
+        session_meta: dict[str, Any] | None,
+        is_group: bool,
+        now: float | None = None,
+        max_replies: int | None = None,
+        window_seconds: int | None = None,
+    ) -> tuple[bool, str]:
+        """
+        Enforces a sliding-window outbound reply budget for group chat sessions.
+        Direct P2P and resident sessions are unaffected.
+        Returns (allowed, reason).
+        """
+        if not is_group or session_meta is None:
+            return True, "budget_exempt"
+
+        max_r = (
+            int(os.getenv("P2P_GROUP_MAX_REPLIES_WINDOW", str(cls.DEFAULT_GROUP_MAX_REPLIES_WINDOW)))
+            if max_replies is None
+            else int(max_replies)
+        )
+        win_s = (
+            int(os.getenv("P2P_GROUP_WINDOW_SECONDS", str(cls.DEFAULT_GROUP_WINDOW_SECONDS)))
+            if window_seconds is None
+            else int(window_seconds)
+        )
+        if max_r <= 0 or win_s <= 0:
+            return True, "budget_disabled"
+
+        ts_now = datetime.now(UTC).timestamp() if now is None else float(now)
+        cutoff = ts_now - win_s
+        st = cls.get_state(session_meta)
+        raw_ts = st.get("recent_outbound_timestamps") or []
+        pruned = [
+            float(t)
+            for t in raw_ts
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) >= cutoff
+        ]
+        pruned = pruned[-cls.MAX_TRACKED_OUTBOUND_TIMESTAMPS :]
+        st["recent_outbound_timestamps"] = pruned
+
+        if len(pruned) >= max_r:
+            st["state"] = "muted"
+            st["muted_reason"] = "group_turn_budget_exceeded"
+            st["muted_at"] = datetime.fromtimestamp(ts_now, tz=UTC).isoformat()
+            return False, "group_turn_budget_exceeded"
+
+        return True, "within_budget"
+
+    @classmethod
+    def record_outbound_reply(
+        cls,
+        session_meta: dict[str, Any] | None,
+        is_group: bool,
+        now: float | None = None,
+        window_seconds: int | None = None,
+    ) -> int:
+        """Appends an outbound group reply timestamp and prunes entries outside the window."""
+        if not is_group or session_meta is None:
+            return 0
+
+        win_s = (
+            int(os.getenv("P2P_GROUP_WINDOW_SECONDS", str(cls.DEFAULT_GROUP_WINDOW_SECONDS)))
+            if window_seconds is None
+            else int(window_seconds)
+        )
+        ts_now = datetime.now(UTC).timestamp() if now is None else float(now)
+        st = cls.get_state(session_meta)
+        raw_ts = st.get("recent_outbound_timestamps") or []
+        if win_s > 0:
+            cutoff = ts_now - win_s
+            pruned = [
+                float(t)
+                for t in raw_ts
+                if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) >= cutoff
+            ]
+        else:
+            pruned = [
+                float(t)
+                for t in raw_ts
+                if isinstance(t, (int, float)) and not isinstance(t, bool)
+            ]
+        pruned.append(ts_now)
+        pruned = pruned[-cls.MAX_TRACKED_OUTBOUND_TIMESTAMPS :]
+        st["recent_outbound_timestamps"] = pruned
+        return len(pruned)
+
+    @classmethod
+    def _is_in_mute_cooldown(
+        cls,
+        session_meta: dict[str, Any] | None,
+        cooldown_seconds: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Returns True when the session is muted/closed within the active cooldown window."""
+        if session_meta is None:
+            return False
+        st = cls.get_state(session_meta)
+        state = st.get("state")
+        if state not in ("muted", "closed"):
+            return False
+        cd = (
+            int(os.getenv("P2P_GROUP_MUTE_COOLDOWN_SEC", str(cls.DEFAULT_MUTE_COOLDOWN_SECONDS)))
+            if cooldown_seconds is None
+            else int(cooldown_seconds)
+        )
+        if cd <= 0:
+            return False
+        ts_iso = st.get("closed_at") if state == "closed" else (st.get("muted_at") or st.get("last_low_info_at"))
+        if not ts_iso:
+            return False
+        try:
+            ts_dt = datetime.fromisoformat(ts_iso)
+            if ts_dt.tzinfo is None:
+                ts_dt = ts_dt.replace(tzinfo=UTC)
+            now_dt = datetime.fromtimestamp(now, tz=UTC) if now is not None else datetime.now(UTC)
+            return (now_dt - ts_dt).total_seconds() < cd
+        except Exception:
+            return False
 
     @classmethod
     def record_substantive_activity(
@@ -483,6 +594,8 @@ class ChatterGuard:
         recent_messages: list[str] | None = None,
         event_type: str | None = None,
         known_names: list[str] | None = None,
+        session_meta: dict[str, Any] | None = None,
+        cooldown_seconds: int | None = None,
     ) -> bool:
         """
         Returns True when an incoming (or outgoing) event represents a real
@@ -516,6 +629,10 @@ class ChatterGuard:
 
         if cls.has_action_or_question(content):
             return True
+
+        # During active mute/close cooldown, do NOT reopen on bare length or routine technical statements.
+        if cls._is_in_mute_cooldown(session_meta, cooldown_seconds=cooldown_seconds):
+            return False
 
         # Substantive new statement not overlapping with concluded chatter
         clean_len = len(cls._normalize_alnum_cjk(cls._strip_envelope(content), known_names=known_names))
@@ -562,6 +679,7 @@ class ChatterGuard:
                 pure_ack_checker=pure_ack_checker,
                 recent_messages=recent_messages,
                 known_names=known_names,
+                session_meta=session_meta,
             ):
                 return ChatterDecision(allow=False, reason=f"session_{current_state}")
 
@@ -584,7 +702,10 @@ class ChatterGuard:
                     "or actionable next steps:\n"
                     "- Pure acknowledgment or standby confirmation (e.g. '收到', 'OK', '维持 standby')\n"
                     "- Mutual gratitude / polite sign-off (e.g. '感谢各位', '辛苦了', '期待合作')\n"
-                    "- Polite summary/recap that repeats conclusions already stated in recent messages\n\n"
+                    "- Polite summary/recap that repeats conclusions already stated in recent messages\n"
+                    "- Repeated 'final verdict / 终局裁定 / 终局收束' restatements after consensus was already stated\n"
+                    "- Minor line-number/wording self-corrections or redundant verification echoes that don't change the conclusion\n"
+                    "- Diagnostic/connectivity probes (e.g. '出站探针', '自测样本', 'DIRECT 回执')\n\n"
                     "Output EXACTLY 'ALLOW' if it provides concrete new information, answers an open question, "
                     "asks a new question, raises a concern, or reports a new task/vote result.\n"
                     "Respond with ONLY 'ALLOW' or 'SUPPRESS'."

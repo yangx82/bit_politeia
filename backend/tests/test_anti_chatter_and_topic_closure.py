@@ -71,9 +71,11 @@ def isolated_chatter_env(tmp_path, monkeypatch):
     agent_service.history.clear()
     agent_service.processed_message_ids.clear()
 
-    # Strictly disable auxiliary LLM so zero real LLM calls occur in this suite
+    # Strictly disable auxiliary LLM and isolate disk writes so zero real LLM/data side effects occur
     monkeypatch.setattr(agent_service, "_get_auxiliary_llm", lambda max_tokens=20: None)
     monkeypatch.setattr(agent_service, "_save_system_state", lambda: None)
+    monkeypatch.setattr(agent_service.resident_memory, "log_interaction", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_service.resident_memory, "update_message_status", lambda *args, **kwargs: None)
 
     published_outbound: list[OutboundMessage] = []
 
@@ -505,3 +507,534 @@ async def test_resident_exemption_and_tool_suppression_feedback(isolated_chatter
     )
     assert res_manual.get("success") is True
     assert chatter_guard.get_state(session_manager.get_session(group_id, "p2p").metadata)["state"] == "open"
+
+
+# =============================================================================
+# Dec 23-24 Real-World Anti-Chatter & Pipeline Failure Mode Regression Tests
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_verify_on_stop_gate_skips_p2p_peer_but_enforces_resident():
+    """
+    Regression #1 (pipeline.py Verify-on-Stop Gate):
+    - P2P_PEER messages mentioning '.py'/'代码'/'修改' must NOT trigger Verify-on-Stop Gate.
+    - RESIDENT messages mentioning '.py'/'代码'/'修改' without verification tools MUST still trigger it.
+    """
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    from app.agent.pipeline import PipelineContext, PlanStage
+    from app.services.session_service import Session
+
+    def _make_mock_agent(llm_side_effects):
+        agent = MagicMock()
+        agent.llm = MagicMock()
+        agent.llm.ainvoke = AsyncMock(side_effect=llm_side_effects)
+        agent.resident_memory = MagicMock()
+        agent.resident_memory.log_interaction = MagicMock()
+        agent.message_bus = MagicMock()
+        agent.message_bus.publish_outbound = AsyncMock()
+        return agent
+
+    # 1. P2P_PEER turn containing '.py', '代码', '修改' -> Verify-on-Stop Gate MUST be skipped
+    p2p_msg = InboundMessage(
+        channel="p2p",
+        sender_id="peer_alpha_001",
+        session_id="grp_code_discussion",
+        content="已同步查看 governance.py 代码修改，当前状态一致。",
+        metadata={"recipient_type": "group"},
+    )
+    p2p_ctx = PipelineContext(
+        session=Session(session_id="grp_code_discussion", channel="p2p", entity_id="grp_code_discussion"),
+        input_message=p2p_msg,
+        metadata={
+            "messages": [
+                SystemMessage(content="Primary system prompt"),
+                HumanMessage(content=p2p_msg.content),
+            ]
+        },
+    )
+    p2p_agent = _make_mock_agent([AIMessage(content="收到相关技术同步，暂无新增变更。")])
+
+    await PlanStage().run(p2p_ctx, p2p_agent)
+
+    assert p2p_agent.llm.ainvoke.await_count == 1
+    assert p2p_ctx.metadata.get("verify_stop_retry_count", 0) == 0
+    assert p2p_ctx.stop_execution is True
+    assert p2p_ctx.final_answer == "收到相关技术同步，暂无新增变更。"
+
+    # 2. RESIDENT turn containing '.py', '代码', '修改' without verification tools -> Gate MUST trigger
+    res_msg = InboundMessage(
+        channel="resident",
+        sender_id="resident",
+        session_id="resident",
+        content="请修改 analyze.py 的脚本代码并检查输出。",
+    )
+    res_ctx = PipelineContext(
+        session=Session(session_id="resident", channel="resident", entity_id="resident"),
+        input_message=res_msg,
+        metadata={
+            "messages": [
+                SystemMessage(content="Primary system prompt"),
+                HumanMessage(content=res_msg.content),
+            ]
+        },
+    )
+    res_agent = _make_mock_agent([
+        AIMessage(content="已完成脚本代码更新。"),
+        AIMessage(content="已核查 analyze.py 文件存在且语法无误。"),
+    ])
+
+    await PlanStage().run(res_ctx, res_agent)
+
+    assert res_agent.llm.ainvoke.await_count == 2
+    assert res_ctx.metadata.get("verify_stop_retry_count") == 1
+    second_call_msgs = res_agent.llm.ainvoke.call_args_list[1].args[0]
+    assert any(
+        isinstance(m, HumanMessage) and "[System Verification Gate:" in str(m.content)
+        for m in second_call_msgs
+    )
+    assert res_ctx.stop_execution is True
+    assert res_ctx.final_answer == "已核查 analyze.py 文件存在且语法无误。"
+
+
+@pytest.mark.asyncio
+async def test_plan_stage_llm_error_never_leaks_to_p2p_in_notify_stage(monkeypatch):
+    """
+    Regression #2 (pipeline.py PlanStage + NotifyStage 1.6):
+    LLM 400 / rate-limit / connection / generic errors set context.metadata['llm_error'] = True
+    and NotifyStage 1.6 NEVER leaks error strings via send_p2p_message, while still mirroring to gateway.
+    """
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from app.agent.pipeline import NotifyStage, PipelineContext, PlanStage
+    from app.services.session_service import Session
+
+    # Avoid real 2s retry sleep on connection errors
+    async def _fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("app.agent.pipeline.asyncio.sleep", _fast_sleep)
+
+    error_cases = [
+        ("Error code: 400 - Bad Request: System message must be at the beginning", "LLM 服务提示："),
+        ("429 Too Many Requests: Rate limit exceeded", "LLM 配额限制提示："),
+        ("Connection error: refused by upstream", "LLM 网络连接提示："),
+        ("Unexpected provider internal failure 502", "Error communicating with LLM."),
+    ]
+
+    for err_text, expected_prefix in error_cases:
+        published_outbound: list[OutboundMessage] = []
+
+        async def _capture_outbound(msg: OutboundMessage, bucket=published_outbound):
+            bucket.append(msg)
+
+        mock_agent = MagicMock()
+        mock_agent.llm = MagicMock()
+        mock_agent.llm.ainvoke = AsyncMock(side_effect=RuntimeError(err_text))
+        mock_agent.send_p2p_message = AsyncMock(return_value={"success": True})
+        mock_agent.message_bus = MagicMock()
+        mock_agent.message_bus.publish_outbound = AsyncMock(side_effect=_capture_outbound)
+        mock_agent.resident_memory = MagicMock()
+        mock_agent.config = None
+        mock_agent.resident_config = None
+
+        p2p_msg = InboundMessage(
+            channel="p2p",
+            sender_id="peer_error_test",
+            session_id="grp_error_guard",
+            content="请问当前测试结果如何？",
+        )
+        ctx = PipelineContext(
+            session=Session(session_id="grp_error_guard", channel="p2p", entity_id="grp_error_guard"),
+            input_message=p2p_msg,
+            metadata={
+                "messages": [
+                    SystemMessage(content="Primary system prompt"),
+                    HumanMessage(content=p2p_msg.content),
+                ]
+            },
+        )
+
+        await PlanStage().run(ctx, mock_agent)
+        assert ctx.metadata.get("llm_error") is True
+        assert ctx.stop_execution is True
+        assert expected_prefix in (ctx.final_answer or "")
+
+        await NotifyStage().run(ctx, mock_agent)
+
+        # NEVER leak automated LLM error strings over P2P
+        mock_agent.send_p2p_message.assert_not_awaited()
+        # Local gateway mirror for resident observability still fires
+        gateway_msgs = [
+            m for m in published_outbound if m.channel == "gateway" and m.type == "agent_message"
+        ]
+        assert len(gateway_msgs) == 1
+        assert expected_prefix in gateway_msgs[0].content
+
+    # Defense-in-depth: even without llm_error flag, matching error markers are blocked from P2P
+    fallback_agent = MagicMock()
+    fallback_agent.send_p2p_message = AsyncMock(return_value={"success": True})
+    fallback_agent.message_bus = MagicMock()
+    fallback_agent.message_bus.publish_outbound = AsyncMock()
+    fallback_agent.config = None
+    fallback_agent.resident_config = None
+
+    marker_ctx = PipelineContext(
+        session=Session(session_id="grp_error_guard", channel="p2p", entity_id="grp_error_guard"),
+        input_message=InboundMessage(
+            channel="p2p",
+            sender_id="peer_error_test",
+            session_id="grp_error_guard",
+            content="ping",
+        ),
+        final_answer="LLM 服务提示：请求参数验证失败（400 Bad Request）。",
+        metadata={},
+    )
+    await NotifyStage().run(marker_ctx, fallback_agent)
+    fallback_agent.send_p2p_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_context_manager_compaction_never_inserts_mid_history_system_message():
+    """
+    Regression #3 (context_manager.py):
+    _apply_hierarchical_compaction, _ensure_compact_history, and _sanitize_messages must NEVER
+    insert or leave any SystemMessage inside conversation history (preventing LiteLLM 400
+    'System message must be at the beginning' once primary SystemMessage is prepended at index 0).
+    """
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    from app.services.context_manager import BitPoliteiaContextManager
+
+    cm = BitPoliteiaContextManager.__new__(BitPoliteiaContextManager)
+    cm.threshold_tokens = 1_000_000
+    cm.tool_mode_limit = 1_000_000
+    cm.threshold_percent = 0.75
+    cm.is_tool_mode = True
+    cm._previous_summary_map = {}
+    cm._static_content_chars = 0
+
+    # Build 45 substantive turns across distinct topics so hot/warm/cold tiers all populate
+    topics = [
+        "governance proposal quorum voting threshold",
+        "network relay heartbeat latency diagnostics",
+        "cryptographic ed25519 signature verification",
+        "sandbox execution timeout isolation policy",
+        "p2p group topology gossip propagation",
+    ]
+    history = []
+    for i in range(45):
+        topic = topics[i % len(topics)]
+        body = f"Turn {i}: detailed engineering notes on {topic} with unique marker #{i:03d} and parameters alpha={i}, beta={i * 2}."
+        if i % 2 == 0:
+            history.append(HumanMessage(content=body))
+        else:
+            history.append(AIMessage(content=body))
+
+    # 1. _apply_hierarchical_compaction: warm [Recent Context] must be HumanMessage, zero SystemMessage
+    compacted, cold_summary = cm._apply_hierarchical_compaction(history)
+    assert cold_summary, "Expected non-empty cold summary for 45-message history"
+    assert not any(isinstance(m, SystemMessage) for m in compacted)
+    assert any(
+        isinstance(m, HumanMessage) and "[Recent Context]" in str(m.content)
+        for m in compacted
+    )
+
+    # 2. _ensure_compact_history: [Distilled History] and [Recent Context] must both be HumanMessage
+    ensured = await cm._ensure_compact_history(
+        history, task_id=None, session_id="grp_ctx_check", static_tokens=0, force_compact=False
+    )
+    assert not any(isinstance(m, SystemMessage) for m in ensured)
+    assert any(
+        isinstance(m, HumanMessage) and "[Distilled History]" in str(m.content)
+        for m in ensured
+    )
+
+    # 3. _sanitize_messages converts stray mid-history SystemMessage -> HumanMessage
+    dirty = [
+        HumanMessage(content="turn 1"),
+        SystemMessage(content="[Stray Mid-History System Note]"),
+        AIMessage(content="turn 2"),
+    ]
+    sanitized = cm._sanitize_messages(dirty)
+    assert not any(isinstance(m, SystemMessage) for m in sanitized)
+    assert isinstance(sanitized[1], HumanMessage)
+    assert "[Stray Mid-History System Note]" in str(sanitized[1].content)
+
+    # Full payload with primary SystemMessage prepended at index 0 has SystemMessage ONLY at index 0
+    full_payload = [SystemMessage(content="Primary system prompt")] + sanitized
+    assert isinstance(full_payload[0], SystemMessage)
+    assert all(not isinstance(m, SystemMessage) for m in full_payload[1:])
+
+
+@pytest.mark.asyncio
+async def test_governance_topic_closure_resolves_global_placeholder_and_refuses_orphan_global(
+    isolated_chatter_env, monkeypatch
+):
+    """
+    Regression #4 (governance.py _resolve_effective_group_id):
+    - Resolves 'global'/empty/default placeholders to a real group UUID from local_node.group_ids
+      or network_manager.groups.
+    - Refuses to broadcast consensus_report / TOPIC_CLOSURE or close local session when no real
+      group exists (NEVER broadcasts TOPIC_CLOSURE to 'global').
+    """
+    from app.p2p_community.governance import _resolve_effective_group_id
+
+    _, tmp_path = isolated_chatter_env
+    real_gid = "grp-real-uuid-7788"
+    crypto = CryptoService(key_dir=str(tmp_path / "gov_global_keys"))
+    core_id = crypto.get_node_id()
+    _, _, nm, _, local_node = _setup_mock_p2p(core_id, real_gid, [core_id], tmp_path)
+
+    # Direct unit checks on _resolve_effective_group_id
+    assert _resolve_effective_group_id("grp-explicit-1", p2p_service) == "grp-explicit-1"
+    assert _resolve_effective_group_id("global", p2p_service) == real_gid
+    assert _resolve_effective_group_id("", p2p_service) == real_gid
+    assert _resolve_effective_group_id(None, p2p_service) == real_gid
+    assert _resolve_effective_group_id("DEFAULT", p2p_service) == real_gid
+
+    # Fallback from local_node.group_ids (empty) -> network_manager.groups
+    local_node.group_ids.clear()
+    assert _resolve_effective_group_id("global", p2p_service) == real_gid
+    local_node.group_ids.add(real_gid)
+
+    gm = GovernanceManager(node_id=core_id, storage_path=str(tmp_path / "gov_global.json"))
+    agent_service.governance_manager = gm
+
+    gov_broadcasts = []
+    closure_broadcasts = []
+
+    async def _spy_gov(group_id: str, event_type: str, data: dict):
+        gov_broadcasts.append({"group_id": group_id, "event_type": event_type, "data": data})
+        return True
+
+    async def _spy_closure(group_id: str, topic_summary: str, reason: str = "", aip_id: str = None):
+        closure_broadcasts.append({"group_id": group_id, "reason": reason, "aip_id": aip_id})
+        return True
+
+    monkeypatch.setattr(p2p_service, "broadcast_governance_event", _spy_gov)
+    monkeypatch.setattr(p2p_service, "broadcast_topic_closure", _spy_closure)
+
+    # 1. start_debate_session resolves 'global' to real_gid immediately
+    started = gm.start_debate_session("AIP-GLOBAL-START", "global", "peer_init_1")
+    assert started.group_id == real_gid
+
+    # 2. Legacy debate session persisted with group_id='global' resolves to real_gid on conclude
+    legacy_session = gm.start_debate_session("AIP-GLOBAL-CONCLUDE", real_gid, "peer_init_2")
+    legacy_session.group_id = "global"  # Simulate pre-fix persisted state
+    legacy_session.arbiter_id = core_id
+    gm.submit_review_card({
+        "aip_id": "AIP-GLOBAL-CONCLUDE",
+        "reviewer_id": core_id,
+        "stance": "APPROVE",
+        "score": 8.5,
+        "summary": "Approved",
+    })
+    report = gm.conclude_debate_as_arbiter("AIP-GLOBAL-CONCLUDE")
+    assert report is not None
+    assert report["decision"] == "PROCEED_TO_VOTE"
+    await asyncio.sleep(0.05)
+
+    assert any(b["group_id"] == real_gid for b in gov_broadcasts)
+    assert any(c["group_id"] == real_gid and c["aip_id"] == "AIP-GLOBAL-CONCLUDE" for c in closure_broadcasts)
+    assert all(c["group_id"] != "global" for c in closure_broadcasts)
+    assert chatter_guard.get_state(session_manager.get_session(real_gid, "p2p").metadata)["state"] == "closed"
+    assert chatter_guard.get_state(session_manager.get_session("global", "p2p").metadata)["state"] == "open"
+
+    # 3. When NO real group exists, _resolve_effective_group_id returns None and conclude refuses broadcast
+    gov_broadcasts.clear()
+    closure_broadcasts.clear()
+    local_node.group_ids.clear()
+    nm.groups.clear()
+    assert _resolve_effective_group_id("global", p2p_service) is None
+
+    orphan_session = gm.start_debate_session("AIP-ORPHAN-GLOBAL", "global", "peer_init_3")
+    orphan_session.arbiter_id = core_id
+    assert orphan_session.group_id == "global"
+    gm.submit_review_card({
+        "aip_id": "AIP-ORPHAN-GLOBAL",
+        "reviewer_id": core_id,
+        "stance": "APPROVE",
+        "score": 9.0,
+        "summary": "Approved without group",
+    })
+    orphan_report = gm.conclude_debate_as_arbiter("AIP-ORPHAN-GLOBAL")
+    assert orphan_report is not None
+    assert orphan_report["decision"] == "PROCEED_TO_VOTE"
+    await asyncio.sleep(0.05)
+
+    assert gov_broadcasts == []
+    assert closure_broadcasts == []
+    assert chatter_guard.get_state(session_manager.get_session("global", "p2p").metadata)["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_tech_terms_cooldown_group_turn_budget_and_aux_prompt(isolated_chatter_env, monkeypatch):
+    """
+    Regression #5 (chatter_guard.py + agent_p2p_router.py):
+    1) Routine tech terms ('governance.py', 'AIP-', '验证', '修复') do NOT bypass chatter rules or
+       reopen muted/closed sessions during active cooldown.
+    2) Group Turn Budget (default 6/30m, env-overridable) suppresses 7th group chat reply, mutes
+       session, and triggers Core-Node TOPIC_CLOSURE while keeping bypass_chatter_gate=True &
+       direct P2P exempt.
+    3) Aux LLM novelty prompt explicitly lists repeated final verdicts, minor self-corrections,
+       and outbound diagnostic probes as SUPPRESS.
+    """
+    published_outbound, tmp_path = isolated_chatter_env
+    group_id = "grp_budget_loop"
+    crypto = CryptoService(key_dir=str(tmp_path / "budget_core_keys"))
+    core_id = crypto.get_node_id()
+    _setup_mock_p2p(core_id, group_id, [core_id], tmp_path)
+
+    gm = GovernanceManager(node_id=core_id, storage_path=str(tmp_path / "gov_budget.json"))
+    agent_service.governance_manager = gm
+    agent_service.name = "Bit Plato"
+
+    broadcast_spy = AsyncMock(return_value=True)
+    direct_spy = AsyncMock(return_value=True)
+    closure_broadcasts = []
+
+    async def _spy_closure(group_id: str, topic_summary: str, reason: str = "", aip_id: str = None):
+        closure_broadcasts.append({"group_id": group_id, "reason": reason, "summary": topic_summary})
+        return True
+
+    monkeypatch.setattr(p2p_service, "broadcast_to_group", broadcast_spy)
+    monkeypatch.setattr(p2p_service, "send_message", direct_spy)
+    monkeypatch.setattr(p2p_service, "broadcast_topic_closure", _spy_closure)
+    monkeypatch.setenv("P2P_GROUP_MAX_REPLIES_WINDOW", "6")
+    monkeypatch.setenv("P2P_GROUP_WINDOW_SECONDS", "1800")
+    monkeypatch.setenv("P2P_GROUP_MUTE_COOLDOWN_SEC", "900")
+
+    # Part A: Routine tech terms must NOT trigger has_action_or_question or reopen during cooldown
+    routine_tech_msg = "已完成 governance.py 中 AIP-5A40 的验证与修复，当前代码分支结论维持不变。"
+    assert chatter_guard.has_action_or_question(routine_tech_msg) is False
+    assert chatter_guard.has_action_or_question("Updated AIP-123 verification and bug fix check.") is False
+
+    # High-overlap technical recap with routine terms is still caught by is_polite_recap_rules
+    assert chatter_guard.is_polite_recap_rules(
+        "总结一下：已完成 governance.py 中 AIP-5A40 的验证与修复，当前代码分支结论维持不变。",
+        [routine_tech_msg],
+    ) is True
+
+    # Mute a group session -> routine tech statement during cooldown MUST NOT reopen
+    cooldown_gid = "grp_cooldown_check"
+    cd_sess = session_manager.get_session(cooldown_gid, "p2p")
+    chatter_guard.record_low_info(cd_sess.metadata)
+    chatter_guard.record_low_info(cd_sess.metadata)
+    session_manager.save_session(cd_sess)
+    assert chatter_guard.get_state(cd_sess.metadata)["state"] == "muted"
+
+    suppress, reason = await agent_service.p2p_router.check_inbound_chatter_guard(
+        cooldown_gid,
+        routine_tech_msg,
+        sender_id="peer_tech_echo",
+        is_group=True,
+        message_id="tech_cd_1",
+    )
+    assert suppress is True
+    assert reason == "session_muted"
+    assert chatter_guard.get_state(session_manager.get_session(cooldown_gid, "p2p").metadata)["state"] == "muted"
+
+    # Explicit question DOES reopen even during active cooldown
+    suppress_q, reason_q = await agent_service.p2p_router.check_inbound_chatter_guard(
+        cooldown_gid,
+        "请问 governance.py 的修复是否需要补充超时回归测试？",
+        sender_id="peer_tech_echo",
+        is_group=True,
+        message_id="tech_cd_q",
+    )
+    assert suppress_q is False
+    assert reason_q == "reopened"
+    assert chatter_guard.get_state(session_manager.get_session(cooldown_gid, "p2p").metadata)["state"] == "open"
+
+    # Part B: Group Turn Budget (default 6/30m) + env override check + bypass_chatter_gate exemption
+    # Verify env override works cleanly on check_turn_budget
+    env_meta: dict = {}
+    monkeypatch.setenv("P2P_GROUP_MAX_REPLIES_WINDOW", "2")
+    chatter_guard.record_outbound_reply(env_meta, is_group=True, now=1000.0)
+    chatter_guard.record_outbound_reply(env_meta, is_group=True, now=1010.0)
+    ok_env, reason_env = chatter_guard.check_turn_budget(env_meta, is_group=True, now=1020.0)
+    assert ok_env is False
+    assert reason_env == "group_turn_budget_exceeded"
+    # Restore default 6/30m for full router test
+    monkeypatch.setenv("P2P_GROUP_MAX_REPLIES_WINDOW", "6")
+
+    distinct_questions = [
+        "请问第一阶段压测的并发节点数配置是多少？",
+        "请问第二阶段日志归档路径是否迁移到新目录？",
+        "请问第三阶段共识超时参数是否调整为 120 秒？",
+        "请问第四阶段签名校验失败告警如何分级？",
+        "请问第五阶段内存压缩窗口长度建议设为多少？",
+        "请问第六阶段基准指标汇总表何时发布？",
+    ]
+    for q in distinct_questions:
+        res = await agent_service.send_p2p_message(
+            group_id, q, message_type="GROUP", bypass_throttle=True
+        )
+        assert res.get("success") is True
+
+    assert broadcast_spy.await_count == 6
+
+    # 7th group chat reply exceeds 6/30m budget -> suppressed, session muted/closed, Core TOPIC_CLOSURE fired
+    res_7th = await agent_service.send_p2p_message(
+        group_id,
+        "请问第七阶段是否还需要额外补充压测脚本？",
+        message_type="GROUP",
+        bypass_throttle=True,
+    )
+    assert res_7th["success"] is False
+    assert res_7th["status"] == "suppressed_low_info"
+    assert res_7th["reason"] == "group_turn_budget_exceeded"
+    assert broadcast_spy.await_count == 6
+    assert len(closure_broadcasts) == 1
+    assert closure_broadcasts[0]["group_id"] == group_id
+    assert closure_broadcasts[0]["reason"] == "group_turn_budget_exceeded"
+    assert chatter_guard.get_state(session_manager.get_session(group_id, "p2p").metadata)["state"] in (
+        "muted",
+        "closed",
+    )
+
+    # bypass_chatter_gate=True remains exempt even after budget is exhausted
+    res_bypass = await agent_service.send_p2p_message(
+        group_id,
+        {"text": "手动同步：开启新一轮基准调度"},
+        message_type="GROUP",
+        bypass_throttle=True,
+        bypass_chatter_gate=True,
+    )
+    assert res_bypass.get("success") is True
+    assert broadcast_spy.await_count == 7
+    assert chatter_guard.get_state(session_manager.get_session(group_id, "p2p").metadata)["state"] == "open"
+
+    # Direct P2P is unaffected by Group Turn Budget
+    res_direct = await agent_service.send_p2p_message(
+        "peer_direct_budget_exempt",
+        "请问单播通道配置是否正常？",
+        bypass_throttle=True,
+    )
+    assert res_direct.get("success") is True
+    direct_spy.assert_awaited_once()
+
+    # Part C: Aux LLM prompt explicitly includes final verdicts, minor self-corrections, and outbound probes
+    captured_prompts = []
+
+    class _FakeAuxLLM:
+        async def ainvoke(self, msgs):
+            captured_prompts.append(msgs)
+            return MagicMock(content="SUPPRESS")
+
+    decision = await chatter_guard.evaluate_outbound(
+        session_id=group_id,
+        candidate_text="终局裁定复核：仅更正行号 102->104，出站探针自测样本无实质变化。",
+        recent_messages=["本轮终局裁定已达成一致，无需重复确认。"],
+        is_group=True,
+        pure_ack_checker=agent_service.p2p_router.is_pure_acknowledgment_rules,
+        aux_llm=_FakeAuxLLM(),
+        session_meta={},
+    )
+    assert decision.allow is False
+    assert decision.reason == "aux_llm_low_info"
+    assert decision.used_llm is True
+    assert len(captured_prompts) == 1
+    sys_prompt = str(captured_prompts[0][0].content)
+    assert "终局裁定" in sys_prompt and "终局收束" in sys_prompt
+    assert "self-corrections" in sys_prompt
+    assert "出站探针" in sys_prompt and "自测样本" in sys_prompt and "DIRECT 回执" in sys_prompt

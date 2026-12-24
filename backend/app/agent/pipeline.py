@@ -418,6 +418,7 @@ class PlanStage(PipelineStage):
                     context.continuation_reason = f"API_ERROR: {err_msg}"
 
                 context.final_answer = user_friendly_err
+                context.metadata["llm_error"] = True
                 context.stop_execution = True
                 return
 
@@ -560,13 +561,20 @@ class PlanStage(PipelineStage):
                         except Exception as fb_err:
                             logger.error(f"Fallback missing tool prompt also failed: {fb_err}")
 
-            # Verify-on-Stop Gate: Check if resident code was modified or mentioned but unverified
+            # Verify-on-Stop Gate: Check if resident code was modified or mentioned but unverified (RESIDENT origin only)
+            from .capability_policy import ExecutionOrigin, classify_origin
+
+            verify_origin = classify_origin(
+                getattr(context.input_message, "channel", None),
+                getattr(context.input_message, "sender_id", None),
+                getattr(context.input_message, "metadata", None),
+            )
             verify_stop_retry_count = context.metadata.get("verify_stop_retry_count", 0)
             user_query = str(context.input_message.content or "").lower()
             code_task_keywords = ["编写", "修改", "脚本", "代码", "程序", "metabolic", "cage", "analysis", ".py", "python", ".m", "matlab"]
             is_code_related_task = any(kw in user_query for kw in code_task_keywords)
 
-            if is_code_related_task and verify_stop_retry_count < 1:
+            if verify_origin == ExecutionOrigin.RESIDENT and is_code_related_task and verify_stop_retry_count < 1:
                 # Inspect recent messages for verification tools
                 recent_tool_names = []
                 for m in messages[-10:]:
@@ -909,11 +917,26 @@ class NotifyStage(PipelineStage):
                         confirmation = fw_result.sanitized_text
 
             # 1.6 P2P Outbound Fallback Delivery: Ensure peer receives message if tool call was omitted
+            _llm_error_markers = (
+                "LLM 网络连接提示：",
+                "LLM 服务提示：",
+                "LLM 配额限制提示：",
+                "LLM 限制提示：",
+                "Error communicating with LLM.",
+            )
+            is_llm_error_reply = bool(context.metadata.get("llm_error")) or any(
+                marker in confirmation for marker in _llm_error_markers
+            )
+            if is_llm_error_reply and context.input_message.channel == "p2p":
+                logger.warning(
+                    f"[{context.session.session_id}] Suppressing outbound P2P delivery of automated LLM error notice."
+                )
             if (
                 context.input_message.channel == "p2p"
                 and confirmation
                 and "[NO_RESPONSE_NEEDED]" not in confirmation
                 and not context.metadata.get("privacy_breach_suppressed")
+                and not is_llm_error_reply
             ):
                 p2p_tool_results = [r for r in context.tool_results if r.get("tool") == "send_p2p_message"]
                 p2p_tool_called = bool(p2p_tool_results)

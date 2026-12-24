@@ -82,6 +82,44 @@ _DIRECT_VIOLATION_EN_RE = re.compile(
 )
 
 
+_PLACEHOLDER_GROUP_IDS = frozenset({"global", "default", "all"})
+
+
+def _resolve_effective_group_id(group_id: str | None, p2p_svc: Any) -> str | None:
+    """Resolve a real target group ID, falling back to active P2P membership for placeholder IDs."""
+    if isinstance(group_id, str):
+        cleaned = group_id.strip()
+        if cleaned and cleaned.lower() not in _PLACEHOLDER_GROUP_IDS:
+            return cleaned
+
+    if p2p_svc is None:
+        return None
+
+    local_node = getattr(p2p_svc, "local_node", None)
+    raw_local_groups = getattr(local_node, "group_ids", None) if local_node is not None else None
+    if isinstance(raw_local_groups, (set, list, tuple, frozenset)) and raw_local_groups:
+        candidates = sorted(
+            gid.strip()
+            for gid in raw_local_groups
+            if isinstance(gid, str) and gid.strip() and gid.strip().lower() not in _PLACEHOLDER_GROUP_IDS
+        )
+        if candidates:
+            return candidates[0]
+
+    nm = getattr(p2p_svc, "network_manager", None)
+    raw_nm_groups = getattr(nm, "groups", None) if nm is not None else None
+    if isinstance(raw_nm_groups, dict) and raw_nm_groups:
+        candidates = sorted(
+            gid.strip()
+            for gid in raw_nm_groups
+            if isinstance(gid, str) and gid.strip() and gid.strip().lower() not in _PLACEHOLDER_GROUP_IDS
+        )
+        if candidates:
+            return candidates[0]
+
+    return None
+
+
 def _to_epoch(value: float | int | datetime | str | None) -> float:
     """Convert numeric epoch, datetime, or ISO string to UTC epoch seconds."""
     if value is None:
@@ -1418,6 +1456,13 @@ class GovernanceManager:
         round_timeout_seconds: int = 180,
     ) -> DebateSession:
         """Starts a structured two-round debate session moderated by the group's Core Node."""
+        try:
+            from ..services.p2p_service import p2p_service
+            resolved_gid = _resolve_effective_group_id(group_id, p2p_service)
+            if resolved_gid:
+                group_id = resolved_gid
+        except Exception:
+            pass
         core_ids = self.get_core_node_ids(group_id)
         arbiter_id = core_ids[0] if core_ids else initiator_id
 
@@ -1575,16 +1620,24 @@ class GovernanceManager:
             from ..services.p2p_service import p2p_service
             from ..services.agent_service import agent_service
 
+            effective_gid = _resolve_effective_group_id(session.group_id, p2p_service)
+            if effective_gid is None:
+                logger.warning(
+                    f"[Governance] Skipping consensus/TOPIC_CLOSURE broadcast for AIP {aip_id}: "
+                    f"no real group ID could be resolved from {session.group_id!r}."
+                )
+                return report
+
             async def _broadcast_report():
                 try:
                     await p2p_service.broadcast_governance_event(
-                        group_id=session.group_id,
+                        group_id=effective_gid,
                         event_type="consensus_report",
                         data=report,
                     )
                     if decision in ("PROCEED_TO_VOTE", "REJECTED"):
                         await p2p_service.broadcast_topic_closure(
-                            group_id=session.group_id,
+                            group_id=effective_gid,
                             topic_summary=report["synthesis_summary"],
                             reason=f"aip_debate_{decision.lower()}",
                             aip_id=aip_id,
@@ -1596,7 +1649,7 @@ class GovernanceManager:
                 try:
                     from ..services.chatter_guard import chatter_guard
                     from ..services.session_service import session_manager
-                    sess = session_manager.get_session(session.group_id, "p2p")
+                    sess = session_manager.get_session(effective_gid, "p2p")
                     chatter_guard.apply_topic_closure(
                         sess.metadata,
                         summary=report["synthesis_summary"],

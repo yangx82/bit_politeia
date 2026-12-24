@@ -583,9 +583,9 @@ class BitPoliteiaContextManager:
                 f"hot={len(tier.hot)}, warm={len(tier.warm)}, cold_chars={len(tier.cold)}"
             )
             
-            # Inject warm tier context if significant
+            # Inject warm tier context if significant (HumanMessage so primary SystemMessage stays solely at index 0)
             if warm_context and len(warm_context) > 100:
-                warm_msg = SystemMessage(content=f"[Recent Context]\n{warm_context[:500]}")
+                warm_msg = HumanMessage(content=f"[Recent Context]\n{warm_context[:500]}")
                 compacted_history = [warm_msg] + compacted_history
             
             return compacted_history, cold_summary
@@ -613,8 +613,8 @@ class BitPoliteiaContextManager:
         if len(history) > 30:
             history, cold_summary = self._apply_hierarchical_compaction(history)
             if cold_summary:
-                # Inject cold summary as system context at the beginning
-                cold_msg = SystemMessage(content=f"[Distilled History]\n{cold_summary[:1000]}")
+                # Inject cold summary as HumanMessage so primary SystemMessage stays solely at index 0
+                cold_msg = HumanMessage(content=f"[Distilled History]\n{cold_summary[:1000]}")
                 history = [cold_msg] + history
         
         # 1. Calculate effective threshold accounting for static content
@@ -857,9 +857,25 @@ Write only the summary body. Do not include any preamble or prefix."""
     def _sanitize_messages(self, messages: list[BaseMessage]) -> list[BaseMessage]:
         """
         Ensures that every ToolMessage has a corresponding AIMessage with tool_calls,
-        and every tool_call in an AIMessage has a ToolMessage response.
-        This prevents 400 errors from strict LLM providers (OpenAI/Anthropic).
+        every tool_call in an AIMessage has a ToolMessage response, and no SystemMessage
+        appears inside conversation history (index 0 is reserved for the primary system prompt).
+        This prevents 400 errors from strict LLM providers (OpenAI/Anthropic/LiteLLM).
         """
+        # 0. Convert any SystemMessage inside history to HumanMessage
+        converted_sys = 0
+        normalized = []
+        for msg in messages:
+            if isinstance(msg, SystemMessage):
+                normalized.append(HumanMessage(content=str(msg.content)))
+                converted_sys += 1
+            else:
+                normalized.append(msg)
+        if converted_sys:
+            messages = normalized
+            logger.info(
+                f"Context Sanitizer: Converted {converted_sys} mid-history SystemMessage(s) to HumanMessage."
+            )
+
         # 1. Identify all tool_call_ids present in the assistant messages
         surviving_call_ids = set()
         for msg in messages:
