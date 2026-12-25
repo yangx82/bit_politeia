@@ -9,9 +9,9 @@ UTC = timezone.utc
 from typing import Any
 
 try:
-    from ..p2p_community.governance import AIPProposal, ElectionType, Vote
+    from ..p2p_community.governance import AIPProposal, ElectionType, Vote, _normalize_str_list
 except (ImportError, ValueError):
-    from app.p2p_community.governance import AIPProposal, ElectionType, Vote
+    from app.p2p_community.governance import AIPProposal, ElectionType, Vote, _normalize_str_list
 
 logger = logging.getLogger(__name__)
 
@@ -748,8 +748,8 @@ class EvolutionService:
         capability_payload: dict[str, Any] | None = None,
     ) -> AIPProposal:
         """Creates a new Agent Improvement Proposal (AIP) with deterministic collision-proof ID and pre-flight gate."""
-        target_files = target_files or []
-        research_sources = research_sources or []
+        target_files = _normalize_str_list(target_files)
+        research_sources = _normalize_str_list(research_sources)
         patch_ops = list(patch_ops or [])
         test_files = list(test_files or [])
         affected_tests = list(affected_tests or [])
@@ -1604,11 +1604,11 @@ class EvolutionService:
                 aip.title = res_json.get("title", aip.title)
                 aip.description = res_json.get("description", aip.description)
                 if "target_files" in res_json:
-                    aip.target_files = res_json.get("target_files", aip.target_files)
+                    aip.target_files = _normalize_str_list(res_json.get("target_files"))
                 if "proposed_diff" in res_json and res_json.get("proposed_diff"):
                     aip.proposed_diff = res_json.get("proposed_diff")
                 if "research_sources" in res_json:
-                    aip.research_sources = res_json.get("research_sources")
+                    aip.research_sources = _normalize_str_list(res_json.get("research_sources"))
                 aip.status = "revised_draft"
 
                 # Re-sign revised proposal

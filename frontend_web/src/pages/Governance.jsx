@@ -105,29 +105,50 @@ const Governance = () => {
         }
     };
 
-    const aipProposals = proposals.filter(p => 
-        p.scope === 'architecture_evolution' || (p.proposal_id && p.proposal_id.startsWith('AIP-'))
-    );
+    const aipProposals = proposals
+        .filter(p => p.scope === 'architecture_evolution' || (p.proposal_id && p.proposal_id.startsWith('AIP-')))
+        .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
 
     const renderAipCard = (aip) => {
         const meta = aip.metadata || {};
         const title = meta.title || aip.content || aip.proposal_id;
         const description = meta.description || aip.content;
         const status = aip.status || meta.status || 'draft';
-        const targetFiles = meta.target_files || [];
-        const sandbox = meta.sandbox_results || {};
+        const targetFiles = Array.isArray(meta.target_files)
+            ? meta.target_files.map(f => String(f).trim()).filter(Boolean)
+            : typeof meta.target_files === 'string'
+                ? meta.target_files.split(',').map(f => f.trim()).filter(Boolean)
+                : [];
+        const sandbox = (meta.sandbox_results && typeof meta.sandbox_results === 'object' && !Array.isArray(meta.sandbox_results))
+            ? meta.sandbox_results
+            : {};
 
-        let statusBadge = "bg-amber-50 text-amber-700 border-amber-200";
-        let statusLabel = "Draft 草案";
+        let statusBadge = "bg-slate-100 text-slate-600 border-slate-200";
+        let statusLabel = status;
         if (status === 'verified_and_proposed' || status === 'sandbox_passed') {
             statusBadge = "bg-emerald-50 text-emerald-700 border-emerald-200";
             statusLabel = "Verified & Broadcasted 已验证并发布";
+        } else if (status === 'consensus_archived' || status === 'archived') {
+            statusBadge = "bg-indigo-50 text-indigo-700 border-indigo-200";
+            statusLabel = "Consensus Archived 已共识归档";
+        } else if (status === 'pr_submitted') {
+            statusBadge = "bg-blue-50 text-blue-700 border-blue-200";
+            statusLabel = "PR Submitted 已提交 PR";
+        } else if (status === 'patch_applied') {
+            statusBadge = "bg-blue-50 text-blue-700 border-blue-200";
+            statusLabel = "Patch Applied 已应用补丁";
         } else if (status === 'passed' || status === 'merged') {
             statusBadge = "bg-blue-50 text-blue-700 border-blue-200";
             statusLabel = "Passed / Merged 已通过";
-        } else if (status === 'stalled' || status === 'failed' || status === 'rejected') {
+        } else if (['stalled', 'failed', 'rejected', 'abandoned', 'preflight_rejected'].includes(status)) {
             statusBadge = "bg-rose-50 text-rose-700 border-rose-200";
-            statusLabel = "Rejected / 归档";
+            statusLabel = "Rejected / Abandoned 已拒绝/放弃";
+        } else if (['in_discussion', 'debating', 'voting', 'proposed', 'revised_draft'].includes(status)) {
+            statusBadge = "bg-sky-50 text-sky-700 border-sky-200";
+            statusLabel = "In Progress 讨论/表决中";
+        } else if (status === 'draft') {
+            statusBadge = "bg-amber-50 text-amber-700 border-amber-200";
+            statusLabel = "Draft 草案";
         }
 
         return (
@@ -153,8 +174,8 @@ const Governance = () => {
                 {targetFiles.length > 0 && (
                     <div className="mt-3 pt-3 border-t border-slate-100 flex items-center gap-2 flex-wrap text-xs">
                         <span className="text-slate-400 flex items-center gap-1 font-medium"><FileCode size={13} /> 目标文件:</span>
-                        {targetFiles.map(f => (
-                            <span key={f} className="bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-mono">
+                        {targetFiles.map((f, idx) => (
+                            <span key={`${f}-${idx}`} className="bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-mono">
                                 {f}
                             </span>
                         ))}

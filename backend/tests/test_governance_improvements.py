@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 UTC = timezone.utc
 
 from app.p2p_community.governance import (
+    AIPProposal,
     Election,
     ElectionType,
     GovernanceManager,
@@ -20,8 +21,8 @@ from app.p2p_community.governance import (
 
 
 @pytest.fixture
-def governance_manager():
-    return GovernanceManager(node_id="node_author", storage_path="backend/data/test_gov_tmp.json")
+def governance_manager(tmp_path):
+    return GovernanceManager(node_id="node_author", storage_path=str(tmp_path / "test_gov_tmp.json"))
 
 
 def test_initiator_recusal_and_self_voting_prevention(governance_manager):
@@ -155,3 +156,170 @@ async def test_agent_service_cast_vote_blocks_recused_author():
     res = await agent_service.cast_vote("elec_recusal_test", approval=True, reason="Self vote")
     assert res["status"] == "failed"
     assert "Conflict of Interest" in res["reason"]
+
+
+def test_aip_proposal_normalizes_string_list_fields():
+    """Ensure dirty string target_files/research_sources normalize to list[str]."""
+    import json
+
+    raw = {
+        "aip_id": "AIP-DIRTY-001",
+        "initiator_id": "peer_x",
+        "title": "Test",
+        "description": "Test desc",
+        "target_files": "backend/app/services/p2p_service.py, backend/app/services/p2p_dedup_batcher.py , ",
+        "research_sources": "",
+    }
+    aip = AIPProposal.from_dict(raw)
+    assert aip.target_files == [
+        "backend/app/services/p2p_service.py",
+        "backend/app/services/p2p_dedup_batcher.py",
+    ]
+    assert aip.research_sources == []
+
+    # Post-mutation guard in to_dict
+    aip.target_files = "a.py,b.py"  # type: ignore[assignment]
+    aip.research_sources = "https://example.com/1, https://example.com/2"  # type: ignore[assignment]
+    serialized = aip.to_dict()
+    assert serialized["target_files"] == ["a.py", "b.py"]
+    assert serialized["research_sources"] == ["https://example.com/1", "https://example.com/2"]
+
+    # Real runtime dataset regression check (when present)
+    aips_path = Path(__file__).resolve().parent.parent / "data" / "aips.json"
+    if aips_path.exists():
+        records = json.loads(aips_path.read_text(encoding="utf-8"))
+        for entry in records.values():
+            parsed = AIPProposal.from_dict(entry).to_dict()
+            assert isinstance(parsed["target_files"], list)
+            assert all(isinstance(x, str) for x in parsed["target_files"])
+            assert isinstance(parsed["research_sources"], list)
+            assert all(isinstance(x, str) for x in parsed["research_sources"])
+
+
+def test_handle_aip_passed_skips_already_archived(tmp_path):
+    """Ensure _handle_aip_passed does not overwrite consensus_archived or re-submit PR."""
+    import json
+    from unittest.mock import AsyncMock
+
+    gm = GovernanceManager(node_id="node_author", storage_path=str(tmp_path / "gov.json"))
+    aip = AIPProposal(
+        aip_id="AIP-DONE-001",
+        initiator_id="node_author",
+        title="Already Archived",
+        description="desc",
+        status="consensus_archived",
+    )
+    prop = Proposal(
+        proposal_id="prop-done-1",
+        initiator_id="node_author",
+        group_id="grp_1",
+        content=json.dumps({"type": "architecture_evolution", "aip": aip.to_dict()}),
+        status="passed",
+    )
+
+    mock_evo = MagicMock()
+    mock_evo.aips = {aip.aip_id: aip}
+    mock_evo.submit_pr = AsyncMock()
+    mock_crypto = MagicMock()
+    mock_crypto.get_node_id.return_value = "node_author"
+
+    with patch("app.services.evolution_service.evolution_service", mock_evo), patch(
+        "app.services.crypto_service.crypto_service", mock_crypto
+    ):
+        gm._handle_aip_passed(prop)
+
+    assert aip.status == "consensus_archived"
+    mock_evo._save_aips.assert_not_called()
+    mock_evo.record_approval_success.assert_not_called()
+    mock_evo.submit_pr.assert_not_called()
+
+
+def test_receive_p2p_event_does_not_resurrect_finished_or_expired_elections(tmp_path):
+    """Ensure ended/expired remote elections stay out of active_elections."""
+    gm = GovernanceManager(node_id="node_local", storage_path=str(tmp_path / "gov.json"))
+
+    past_start = (datetime.now(UTC) - timedelta(days=90)).isoformat()
+    past_end = (datetime.now(UTC) - timedelta(days=89)).isoformat()
+
+    # 1. Proposal with finished election
+    finished_elec = {
+        "election_id": "elec_old_finished",
+        "group_id": "grp_1",
+        "election_type": "proposal_vote",
+        "initiator_id": "peer_a",
+        "start_time": past_start,
+        "end_time": past_end,
+        "eligible_voters": ["peer_a", "node_local"],
+        "status": "finished",
+        "votes": {},
+    }
+    prop_data = {
+        "proposal_id": "prop_old_1",
+        "initiator_id": "peer_a",
+        "group_id": "grp_1",
+        "content": "Old proposal",
+        "timestamp": past_start,
+        "scope": "group",
+        "status": "passed",
+    }
+    assert gm.receive_p2p_event("proposal", {"proposal": prop_data, "election": finished_elec}) is True
+    assert "elec_old_finished" not in gm.active_elections
+    assert "elec_old_finished" in gm.finished_elections
+
+    # 2. Standalone election already in finished_elections must not resurrect even if remote says active
+    stale_active = dict(finished_elec, status="active", end_time=(datetime.now(UTC) + timedelta(hours=1)).isoformat())
+    assert gm.receive_p2p_event("election", {"election": stale_active}) is True
+    assert "elec_old_finished" not in gm.active_elections
+
+    # 3. Standalone election with past end_time (even if remote says active)
+    expired_standalone = {
+        "election_id": "elec_old_expired",
+        "group_id": "grp_1",
+        "election_type": "proposal_vote",
+        "initiator_id": "peer_a",
+        "start_time": past_start,
+        "end_time": past_end,
+        "eligible_voters": ["peer_a", "node_local"],
+        "status": "active",
+        "votes": {},
+    }
+    assert gm.receive_p2p_event("election", {"election": expired_standalone}) is True
+    assert "elec_old_expired" not in gm.active_elections
+    assert "elec_old_expired" in gm.finished_elections
+
+    assert gm.finalize_expired_elections() == []
+
+
+def test_receive_p2p_event_preserves_local_terminal_aip(tmp_path):
+    """Ensure remote AIP proposal sync cannot downgrade local consensus_archived AIP."""
+    import json
+
+    gm = GovernanceManager(node_id="node_local", storage_path=str(tmp_path / "gov.json"))
+    local_aip = AIPProposal(
+        aip_id="AIP-KEEP-001",
+        initiator_id="peer_a",
+        title="Local Archived",
+        description="desc",
+        status="consensus_archived",
+    )
+    remote_aip_dict = local_aip.to_dict()
+    remote_aip_dict["status"] = "verified_and_proposed"
+
+    prop_data = {
+        "proposal_id": "prop_aip_keep",
+        "initiator_id": "peer_a",
+        "group_id": "grp_1",
+        "content": json.dumps({"type": "architecture_evolution", "aip": remote_aip_dict}),
+        "timestamp": datetime.now(UTC).isoformat(),
+        "scope": "architecture_evolution",
+        "status": "passed",
+    }
+
+    mock_evo = MagicMock()
+    mock_evo.aips = {local_aip.aip_id: local_aip}
+
+    with patch("app.services.evolution_service.evolution_service", mock_evo):
+        assert gm.receive_p2p_event("proposal", {"proposal": prop_data}) is True
+
+    assert mock_evo.aips["AIP-KEEP-001"].status == "consensus_archived"
+    mock_evo._save_aips.assert_not_called()

@@ -1118,6 +1118,13 @@ async def audit_p2p_aip_proposal(aip_id: str) -> str:
         from app.services.evolution_service import evolution_service
 
         llm_client = getattr(agent_service, "llm", None)
+
+        # [FIX-2] 原实现遗漏了 `vote` 的赋值语句，直接引用未定义变量，
+        # 触发 NameError: name 'vote' is not defined；该异常被下方 except 吞掉，
+        # 仅返回 "Error auditing..."，进而被 tool_health_watcher 自动禁用而掩盖症状。
+        # 审计逻辑（6 维 Autonomous Governance Standards）由
+        # evolution_service.audit_aip 承载，返回 Vote 对象。
+        vote = await evolution_service.audit_aip(aip_id, llm_client=llm_client)
         status_str = "APPROVED" if vote.approval else "REJECTED"
         return f"Audit complete for {aip_id}: [{status_str}] Reason: {vote.reason}"
     except Exception as e:

@@ -332,6 +332,34 @@ class ElectionType(Enum):
     ARCHITECTURE_EVOLUTION = "architecture_evolution"
 
 
+_TERMINAL_AIP_STATUSES = frozenset({"pr_submitted", "consensus_archived", "merged"})
+_ENDED_ELECTION_STATUSES = frozenset({"finished", "completed", "early_passed", "early_rejected"})
+
+
+def _is_election_ended(election: Any) -> bool:
+    """Return True if an election is already terminal by status or past its end_time."""
+    if getattr(election, "status", "") in _ENDED_ELECTION_STATUSES:
+        return True
+    end_time = getattr(election, "end_time", None)
+    if isinstance(end_time, datetime):
+        if end_time.tzinfo is None:
+            end_time = end_time.replace(tzinfo=UTC)
+        if end_time <= datetime.now(UTC):
+            return True
+    return False
+
+
+def _normalize_str_list(value: Any) -> list[str]:
+    """Normalize string/list/set/tuple values into a clean list of non-empty strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [s.strip() for s in value.split(",") if s.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    return []
+
+
 @dataclass
 class AIPProposal:
     aip_id: str
@@ -357,15 +385,19 @@ class AIPProposal:
     affected_tests: list[str] = field(default_factory=list)
     capability_payload: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self.target_files = _normalize_str_list(self.target_files)
+        self.research_sources = _normalize_str_list(self.research_sources)
+
     def to_dict(self) -> dict:
         return {
             "aip_id": self.aip_id,
             "initiator_id": self.initiator_id,
             "title": self.title,
             "description": self.description,
-            "target_files": self.target_files,
+            "target_files": _normalize_str_list(self.target_files),
             "proposed_diff": self.proposed_diff,
-            "research_sources": self.research_sources,
+            "research_sources": _normalize_str_list(self.research_sources),
             "sandbox_results": self.sandbox_results,
             "status": self.status,
             "timestamp": self.timestamp.isoformat()
@@ -391,9 +423,9 @@ class AIPProposal:
             initiator_id=data["initiator_id"],
             title=data.get("title", ""),
             description=data.get("description", ""),
-            target_files=data.get("target_files", []),
+            target_files=_normalize_str_list(data.get("target_files")),
             proposed_diff=data.get("proposed_diff", ""),
-            research_sources=data.get("research_sources", []),
+            research_sources=_normalize_str_list(data.get("research_sources")),
             sandbox_results=data.get("sandbox_results", {}),
             status=data.get("status", "draft"),
             timestamp=datetime.fromisoformat(data["timestamp"])
@@ -2024,6 +2056,20 @@ class GovernanceManager:
             logger.warning(f"[Governance] Proposal blocked by active sanction: {restrict_reason}")
             raise PermissionError(restrict_reason)
 
+        # [FIX-1] Hard validation: group_id must exist in hierarchy_manager.
+        # Prevents silent creation of orphan elections bound to a non-existent group
+        # (root cause of "hanging elections" that no node can close).
+        nm = self.hierarchy_manager
+        if nm is not None:
+            if not group_id:
+                raise ValueError("initiate_proposal: group_id is empty and hierarchy_manager has no default group.")
+            groups_map = getattr(nm, "groups", None)
+            if isinstance(groups_map, dict) and group_id not in groups_map:
+                raise ValueError(
+                    f"initiate_proposal: group_id '{group_id}' not found in "
+                    f"hierarchy_manager. Available: {list(groups_map.keys())}"
+                )
+
         proposal_id = str(uuid.uuid4())
         proposal = Proposal(
             proposal_id=proposal_id,
@@ -2478,6 +2524,11 @@ class GovernanceManager:
                         break
 
             if aip:
+                if getattr(aip, "status", "") in _TERMINAL_AIP_STATUSES:
+                    logger.info(
+                        f"[Governance] AIP {aip_id} has already been processed ({aip.status}). Skipping duplicate submission/archival."
+                    )
+                    return
                 aip.status = "passed"
                 evolution_service._save_aips()
                 evolution_service.record_approval_success()
@@ -2491,10 +2542,6 @@ class GovernanceManager:
             )
 
             if (is_core or is_my_proposal) and aip:
-                if getattr(aip, "status", "") in ("pr_submitted", "consensus_archived"):
-                    logger.info(f"[Governance] AIP {aip_id} has already been processed ({aip.status}). Skipping duplicate submission/archival.")
-                    return
-
                 role_label = "Core Arbiter Node" if is_core else f"Proposing Node ({my_id[:8]})"
                 logger.info(f"[Governance] AIP {aip_id} PASSED! {role_label} landing consensus proposal...")
 
@@ -2767,9 +2814,10 @@ class GovernanceManager:
                         if election.election_type == ElectionType.PROPOSAL_VOTE and election.initiator_id:
                             election.excluded_voters.add(election.initiator_id)
 
-                        if election.status == "completed" or getattr(election, "is_finished", False):
-                            self.finished_elections[election.election_id] = election
+                        if election.election_id in self.finished_elections or _is_election_ended(election):
                             self.active_elections.pop(election.election_id, None)
+                            if election.election_id not in self.finished_elections:
+                                self.finished_elections[election.election_id] = election
                         else:
                             self.active_elections[election.election_id] = election
 
@@ -2809,9 +2857,15 @@ class GovernanceManager:
                                             self.active_elections.pop(election_data.get("election_id"), None)
                                         return False
 
-                                evolution_service.aips[remote_aip_id] = remote_aip
-                                evolution_service._save_aips()
-                                logger.info(f"Governance P2P: Ingested remote AIP {remote_aip_id} into EvolutionService")
+                                existing_aip = evolution_service.aips.get(remote_aip_id)
+                                if existing_aip and getattr(existing_aip, "status", "") in _TERMINAL_AIP_STATUSES:
+                                    logger.debug(
+                                        f"Governance P2P: Preserving local terminal AIP {remote_aip_id} ({existing_aip.status}); ignoring remote overwrite."
+                                    )
+                                else:
+                                    evolution_service.aips[remote_aip_id] = remote_aip
+                                    evolution_service._save_aips()
+                                    logger.info(f"Governance P2P: Ingested remote AIP {remote_aip_id} into EvolutionService")
                 except Exception as e:
                     logger.debug(f"Governance P2P: Non-AIP proposal content: {e}")
 
@@ -2861,7 +2915,7 @@ class GovernanceManager:
                     return False
 
                 election_id = election_data.get("election_id")
-                if election_id in self.active_elections:
+                if election_id in self.active_elections or election_id in self.finished_elections:
                     logger.debug(f"Governance P2P: Election {election_id} already exists locally.")
                     return True
 
@@ -2888,8 +2942,12 @@ class GovernanceManager:
                 if election.election_type == ElectionType.PROPOSAL_VOTE and election.initiator_id:
                     election.excluded_voters.add(election.initiator_id)
 
-                self.active_elections[election.election_id] = election
-                logger.info(f"Governance P2P: Successfully ingested remote election {election_id}")
+                if _is_election_ended(election):
+                    self.finished_elections[election.election_id] = election
+                    logger.info(f"Governance P2P: Stored ended remote election {election_id} directly in finished_elections")
+                else:
+                    self.active_elections[election.election_id] = election
+                    logger.info(f"Governance P2P: Successfully ingested remote election {election_id}")
                 self.save_state()
                 if election.group_id:
                     try:
