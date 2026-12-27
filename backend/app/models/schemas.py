@@ -112,7 +112,7 @@ class ElectionModel(BaseModel):
 class ProposalCreateRequest(BaseModel):
     group_id: str
     content: str
-    duration_minutes: int = 60
+    duration_minutes: int = 1440
 
 
 class ResearchPublishRequest(BaseModel):

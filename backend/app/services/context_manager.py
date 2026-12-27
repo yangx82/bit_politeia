@@ -988,11 +988,24 @@ Write only the summary body. Do not include any preamble or prefix."""
             
         return collapsed_messages
 
-    def apply_micro_compaction(self, messages: list[BaseMessage], keep_recent: int = 2) -> None:
+    def apply_micro_compaction(
+        self,
+        messages: list[BaseMessage],
+        keep_recent: int = 10,
+        min_total_chars: int = 60_000,
+        min_msg_chars: int = 4_000,
+        preview_chars: int = 400,
+    ) -> None:
         """
         Micro-compact specific high-output tool results in the message list IN-PLACE.
-        Replaces the content of older tool executions with a placeholder to save context window.
+        Only activates when total message volume reaches `min_total_chars`.
+        Preserves the most recent `keep_recent` compactable tool results and short
+        outputs (`<= min_msg_chars`), truncating older large outputs to a head preview.
         """
+        total_chars = sum(len(str(getattr(m, "content", "") or "")) for m in messages)
+        if total_chars < min_total_chars:
+            return
+
         compactable_tools = {
             "academic_research",
             "execute_shell_command",
@@ -1000,7 +1013,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             "list_dir",
             "search_web"
         }
-        
+
         # 1. Map tool_call_id to tool name by finding them in AIMessages
         call_id_to_name = {}
         for msg in messages:
@@ -1019,18 +1032,35 @@ Write only the summary body. Do not include any preamble or prefix."""
                 if tool_name in compactable_tools:
                     compactable_msg_indices.append(i)
 
-        # 3. If there are more than keep_recent, clear the older ones
-        if len(compactable_msg_indices) > keep_recent:
+        # 3. If there are more than keep_recent, truncate only older large ones
+        if keep_recent <= 0:
+            indices_to_clear = compactable_msg_indices
+        elif len(compactable_msg_indices) > keep_recent:
             indices_to_clear = compactable_msg_indices[:-keep_recent]
-            cleared_count = 0
-            for idx in indices_to_clear:
-                old_msg = messages[idx]
-                if old_msg.content != "[Old tool result content cleared to save memory]":
-                    old_msg.content = "[Old tool result content cleared to save memory]"
-                    cleared_count += 1
-            
-            if cleared_count > 0:
-                logger.info(f"Micro-compaction triggered: Cleared {cleared_count} old tool results.")
+        else:
+            return
+
+        truncated_count = 0
+        for idx in indices_to_clear:
+            old_msg = messages[idx]
+            content_str = str(old_msg.content or "")
+            if (
+                "[truncated old tool output:" in content_str
+                or content_str == "[Old tool result content cleared to save memory]"
+                or len(content_str) <= min_msg_chars
+            ):
+                continue
+            old_msg.content = (
+                f"{content_str[:preview_chars]}\n"
+                f"... [truncated old tool output: {len(content_str)} chars -> kept preview to save context]"
+            )
+            truncated_count += 1
+
+        if truncated_count > 0:
+            logger.info(
+                f"Micro-compaction triggered: Truncated {truncated_count} old tool results "
+                f"(total_chars={total_chars}, keep_recent={keep_recent}, min_msg_chars={min_msg_chars})."
+            )
 
     async def compress_archived_history(self, keep_recent: int = 500) -> dict:
         """Compress archived history (messages older than the most recent `keep_recent`).

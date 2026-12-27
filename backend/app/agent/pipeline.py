@@ -2,6 +2,7 @@ import sys
 import site
 import os
 import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 UTC = timezone.utc
@@ -522,7 +523,7 @@ class PlanStage(PipelineStage):
             retry_count = context.metadata.get("missing_tool_retry_count", 0)
 
             # Universal channel interception: Apply to ALL channels (Feishu, Resident, P2P, etc.)
-            if has_promised_action and retry_count < 3:
+            if has_promised_action and retry_count < 3 and not context.tool_results and len(content_str) < 400:
                 logger.warning(f"[{context.input_message.channel}] Detected promised action in LLM response without tool_calls: '{content_str[:60]}'. Re-prompting for tool invocation (attempt {retry_count+1}/3).")
                 context.metadata["missing_tool_retry_count"] = retry_count + 1
 
@@ -668,6 +669,16 @@ class ExecuteStage(PipelineStage):
             args = tool_call["args"]
             tool_call_id = tool_call["id"]
 
+            call_counts = context.metadata.setdefault("tool_call_counts", {})
+            call_key = f"{tool_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+            repeat_count = call_counts.get(call_key, 0) + 1
+            call_counts[call_key] = repeat_count
+            loop_guard_suffix = (
+                f"\n\n[System Loop Guard: Tool '{tool_name}' with identical arguments has been called {repeat_count} times in this turn. Stop repeating it; reuse existing results, try a different approach, or report the blocker to the resident.]"
+                if repeat_count >= 3
+                else ""
+            )
+
             # Save in-flight execution checkpoint for auto-resume upon restart
             try:
                 from .checkpoint_manager import checkpoint_manager
@@ -758,7 +769,7 @@ class ExecuteStage(PipelineStage):
                             "error": f"PolicyBlocked: {policy_decision.reason}",
                         }
                     )
-                    messages.append(ToolMessage(content=str(result), tool_call_id=tool_call_id))
+                    messages.append(ToolMessage(content=f"{result}{loop_guard_suffix}", tool_call_id=tool_call_id))
                     continue
 
                 # HEARTBEAT: Notify user/network before invoking slow tools
@@ -783,19 +794,25 @@ class ExecuteStage(PipelineStage):
                 if tool_name not in agent.tools_map:
                     result = f"Error: Tool {tool_name} not found."
                 else:
+                    from .capability_policy import reset_current_origin, set_current_origin
+
                     tool_func = agent.tools_map[tool_name]
-                    result = await tool_func.ainvoke(args)
+                    origin_token = set_current_origin(origin)
+                    try:
+                        result = await tool_func.ainvoke(args)
+                    finally:
+                        reset_current_origin(origin_token)
 
                 # Record result
                 context.tool_results.append(
                     {"tool": tool_name, "id": tool_call_id, "output": str(result)}
                 )
 
-                messages.append(ToolMessage(content=str(result), tool_call_id=tool_call_id))
+                messages.append(ToolMessage(content=f"{result}{loop_guard_suffix}", tool_call_id=tool_call_id))
             except Exception as e:
                 logger.error(f"Tool {tool_name} failed: {e}")
                 messages.append(
-                    ToolMessage(content=f"Execution Error: {e!s}", tool_call_id=tool_call_id)
+                    ToolMessage(content=f"Execution Error: {e!s}{loop_guard_suffix}", tool_call_id=tool_call_id)
                 )
 
         # Clear tool calls once executed

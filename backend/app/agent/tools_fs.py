@@ -145,7 +145,14 @@ async def write_file(path: str, content: str) -> str:
         content: The text content to write.
     """
     try:
+        from .capability_policy import check_file_write_allowed, get_current_origin
+
         file_path = _resolve_path(path)
+        allowed, reason = check_file_write_allowed(
+            file_path, origin=get_current_origin(), project_root=PROJECT_ROOT
+        )
+        if not allowed:
+            raise PermissionError(f"Access denied: {reason} ({path})")
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text(content, encoding="utf-8")
         return f"Successfully wrote {len(content)} bytes to {path}"
@@ -163,7 +170,14 @@ async def edit_file(path: str, old_text: str, new_text: str) -> str:
         new_text: The new text to insert.
     """
     try:
+        from .capability_policy import check_file_write_allowed, get_current_origin
+
         file_path = _resolve_path(path)
+        allowed, reason = check_file_write_allowed(
+            file_path, origin=get_current_origin(), project_root=PROJECT_ROOT
+        )
+        if not allowed:
+            raise PermissionError(f"Access denied: {reason} ({path})")
         if not file_path.exists():
             return f"Error: File not found: {path}"
 
@@ -195,6 +209,8 @@ async def copy_files(source: str, destination: str) -> str:
     import shutil
 
     try:
+        from .capability_policy import check_file_write_allowed, get_current_origin
+
         src_path = _resolve_path(source)
         dst_path = _resolve_path(destination)
 
@@ -203,6 +219,14 @@ async def copy_files(source: str, destination: str) -> str:
 
         if src_path.is_dir():
             _check_dir_for_sensitive_files(src_path)
+
+        allowed, reason = check_file_write_allowed(
+            dst_path, origin=get_current_origin(), project_root=PROJECT_ROOT
+        )
+        if not allowed:
+            raise PermissionError(f"Access denied: {reason} ({destination})")
+
+        if src_path.is_dir():
             shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
         else:
             # Ensure parent dir exists
@@ -225,6 +249,8 @@ async def move_files(source: str, destination: str) -> str:
     import shutil
 
     try:
+        from .capability_policy import check_file_write_allowed, get_current_origin
+
         src_path = _resolve_path(source)
         dst_path = _resolve_path(destination)
 
@@ -233,6 +259,18 @@ async def move_files(source: str, destination: str) -> str:
 
         if src_path.is_dir():
             _check_dir_for_sensitive_files(src_path)
+
+        origin = get_current_origin()
+        src_allowed, src_reason = check_file_write_allowed(
+            src_path, origin=origin, project_root=PROJECT_ROOT
+        )
+        if not src_allowed:
+            raise PermissionError(f"Access denied: {src_reason} ({source})")
+        dst_allowed, dst_reason = check_file_write_allowed(
+            dst_path, origin=origin, project_root=PROJECT_ROOT
+        )
+        if not dst_allowed:
+            raise PermissionError(f"Access denied: {dst_reason} ({destination})")
 
         # Ensure parent dir exists
         dst_path.parent.mkdir(parents=True, exist_ok=True)

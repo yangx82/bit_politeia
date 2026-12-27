@@ -18,7 +18,7 @@ const Governance = () => {
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [newProposalContent, setNewProposalContent] = useState('');
     const [selectedGroup, setSelectedGroup] = useState('');
-    const [duration, setDuration] = useState(60);
+    const [duration, setDuration] = useState(1440);
 
     useEffect(() => {
         fetchData();
@@ -295,6 +295,7 @@ const Governance = () => {
             }
         }
         const isExcluded = Boolean(myNodeId && election.excluded_voters?.includes(myNodeId));
+        const isProposalVote = !isCoreNode && !isResearch;
         const remainingInfo = isElectionActive ? getRemainingTimeInfo(election.end_time) : null;
 
         return (
@@ -307,8 +308,11 @@ const Governance = () => {
                                 {typeLabel}
                             </span>
                             {hasExcluded && (
-                                <span className="bg-amber-50 text-amber-800 border border-amber-300 px-2 py-0.5 rounded-full text-[11px] font-medium flex items-center gap-1" title="提案发起人自动利益回避，不计入有效投票分母">
-                                    🛡️ 发起人回避
+                                <span
+                                    className="bg-amber-50 text-amber-800 border border-amber-300 px-2 py-0.5 rounded-full text-[11px] font-medium flex items-center gap-1"
+                                    title={isProposalVote ? "提案发起人视同已投赞同票，不另行开放投票" : "提案发起人自动利益回避，不计入有效投票分母"}
+                                >
+                                    {isProposalVote ? '🛡️ 发起人默认赞成' : '🛡️ 发起人回避'}
                                 </span>
                             )}
                             <span className="text-xs text-slate-400">
@@ -332,7 +336,7 @@ const Governance = () => {
                                         {/* My Vote Status */}
                                         {isExcluded ? (
                                             <span className="px-2.5 py-0.5 rounded-md text-xs bg-slate-100 text-slate-500 font-medium border border-slate-200">
-                                                🚫 发起人回避
+                                                {isProposalVote ? '✅ 发起人（默认赞成）' : '🚫 发起人回避'}
                                             </span>
                                         ) : myVote ? (
                                             isCoreNode ? (
@@ -503,9 +507,18 @@ const Governance = () => {
                     {isElectionActive && (
                         <div className="flex gap-2">
                             {isExcluded ? (
-                                <span className="px-3 py-1.5 bg-slate-100 text-slate-500 rounded-lg text-xs font-medium border border-slate-200 flex items-center gap-1" title="您是本提案的发起人，依规进行利益回避，无表决权">
-                                    <AlertCircle size={13} className="text-amber-600" />
-                                    发起人利益回避 (无表决权)
+                                <span
+                                    className="px-3 py-1.5 bg-slate-100 text-slate-500 rounded-lg text-xs font-medium border border-slate-200 flex items-center gap-1"
+                                    title={isProposalVote ? "提案发起人视同已投赞同票，不另行开放投票" : "您是本提案的发起人，依规进行利益回避，无表决权"}
+                                >
+                                    {isProposalVote ? (
+                                        '✅ 您是提案发起人（视同已赞成，无需另行投票）'
+                                    ) : (
+                                        <>
+                                            <AlertCircle size={13} className="text-amber-600" />
+                                            发起人利益回避 (无表决权)
+                                        </>
+                                    )}
                                 </span>
                             ) : isCoreNode ? (
                                 election.candidates?.map(candidate => (

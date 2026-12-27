@@ -26,7 +26,7 @@ export const getProposals = async () => {
     return response.data;
 }
 
-export const createProposal = async (groupId, content, durationMinutes = 60) => {
+export const createProposal = async (groupId, content, durationMinutes = 1440) => {
     const response = await api.post('/api/v1/governance/proposals', {
         group_id: groupId,
         content,

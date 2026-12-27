@@ -8,9 +8,199 @@ except ImportError:
     def tool(func):
         return func
 
+from pathlib import Path
+import re
+import subprocess
+import asyncio
+
 from ..services.p2p_service import p2p_service
+from .capability_policy import (
+    CodeWritePolicy,
+    ExecutionOrigin,
+    PolicyDecision,
+    format_blocked_message,
+    get_code_write_policy,
+    get_current_origin,
+)
 
 logger = logging.getLogger(__name__)
+
+_GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _check_code_write_tool_allowed(tool_name: str) -> str | None:
+    """Defense-in-depth policy gate for code-mutating tools."""
+    origin = get_current_origin()
+    policy = get_code_write_policy()
+    if origin == ExecutionOrigin.RESIDENT and policy == CodeWritePolicy.RESIDENT_ONLY:
+        return None
+    if origin == ExecutionOrigin.RESIDENT:
+        reason = "code_write_policy_readonly"
+    elif origin == ExecutionOrigin.SYSTEM_INTERNAL:
+        reason = "system_internal_code_write_forbidden"
+    else:
+        reason = f"blocked_high_risk_tool:{tool_name}"
+    return format_blocked_message(
+        PolicyDecision(allowed=False, origin=origin, tool_name=tool_name, reason=reason)
+    )
+
+
+def _validate_git_branch(branch: str) -> tuple[bool, str]:
+    """Validate a git branch name strictly to prevent flag/ref injection."""
+    b = branch.strip()
+    if not b:
+        return False, "Branch name cannot be empty."
+    if b.startswith("-") or b.startswith("/") or b.endswith("/"):
+        return False, f"Invalid branch name '{b}'."
+    if ".." in b or "//" in b or b.endswith(".lock"):
+        return False, f"Invalid branch name '{b}'."
+    if not _GIT_BRANCH_RE.match(b):
+        return False, f"Invalid characters in branch name '{b}'."
+    return True, b
+
+
+def _run_git_pull_ff_only(branch: str | None = None) -> str:
+    """Execute a safe fast-forward git pull from hardcoded origin with shell=False."""
+    repo_root = Path(__file__).resolve().parents[3]
+    remote = "origin"
+
+    def _git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+        )
+
+    if branch is not None and branch.strip():
+        ok, res = _validate_git_branch(branch)
+        if not ok:
+            return f"Error: {res}"
+        target_branch = res
+    else:
+        head_proc = _git("rev-parse", "--abbrev-ref", "HEAD")
+        current = (head_proc.stdout or "").strip()
+        if head_proc.returncode != 0 or not current or current == "HEAD":
+            detail = (head_proc.stderr or head_proc.stdout or "detached HEAD").strip()
+            return f"Error: Cannot determine current branch ({detail})."
+        target_branch = current
+
+    before_proc = _git("rev-parse", "--short", "HEAD")
+    if before_proc.returncode != 0:
+        detail = (before_proc.stderr or before_proc.stdout or "failed").strip()
+        return f"Error: Failed to read current HEAD commit ({detail})."
+    before_sha = (before_proc.stdout or "").strip()
+
+    pull_proc = _git("pull", "--ff-only", remote, target_branch, timeout=60)
+    if pull_proc.returncode != 0:
+        detail = (pull_proc.stderr or pull_proc.stdout or "git pull failed").strip()
+        return f"Error: Fast-forward pull from {remote}/{target_branch} failed: {detail}"
+
+    after_proc = _git("rev-parse", "--short", "HEAD")
+    after_sha = (after_proc.stdout or "").strip() if after_proc.returncode == 0 else before_sha
+    if before_sha == after_sha:
+        return f"Already up to date on {target_branch} ({after_sha})."
+
+    diff_proc = _git("diff", "--stat", f"{before_sha}..{after_sha}")
+    diff_stat = (diff_proc.stdout or "").strip() if diff_proc.returncode == 0 else ""
+    summary = f"Updated {target_branch}: {before_sha} -> {after_sha}"
+    if diff_stat:
+        summary += f"\n{diff_stat}"
+    return summary
+
+
+@tool
+async def pull_github_updates(branch: str | None = None) -> str:
+    """
+    Safely pull fast-forward updates from GitHub (origin) without exposing arbitrary shell access.
+
+    Args:
+        branch: Optional branch name to pull from origin. Defaults to the current checked-out branch.
+    """
+    try:
+        return await asyncio.to_thread(_run_git_pull_ff_only, branch)
+    except subprocess.TimeoutExpired:
+        return "Error: git pull timed out after 60 seconds."
+    except Exception as e:
+        return f"Error pulling GitHub updates: {e!s}"
+
+
+def _verify_passed_proposal(proposal_id: str) -> tuple[bool, str]:
+    """Verify that proposal_id/election_id refers to a passed governance proposal."""
+    try:
+        from app.services.agent_service import agent_service
+    except (ImportError, ModuleNotFoundError):
+        from backend.app.services.agent_service import agent_service
+
+    gov = getattr(agent_service, "governance_manager", None)
+    if gov is None:
+        return False, "governance_manager unavailable"
+
+    # Check direct proposal record first
+    proposals = getattr(gov, "proposals", None)
+    if isinstance(proposals, dict) and proposal_id in proposals:
+        prop = proposals[proposal_id]
+        prop_status = str(getattr(prop, "status", prop.get("status") if isinstance(prop, dict) else "")).lower()
+        if prop_status == "passed":
+            return True, ""
+
+    # Locate matching election record across GovernanceManager or test stubs
+    election = None
+    get_election = getattr(gov, "get_election", None)
+    if callable(get_election):
+        election = get_election(proposal_id)
+
+    if election is None:
+        for attr in ("elections", "finished_elections", "active_elections"):
+            mapping = getattr(gov, attr, None)
+            if not isinstance(mapping, dict):
+                continue
+            if proposal_id in mapping:
+                election = mapping[proposal_id]
+                break
+            for item in mapping.values():
+                item_pid = item.get("proposal_id") if isinstance(item, dict) else getattr(item, "proposal_id", None)
+                item_eid = item.get("election_id") if isinstance(item, dict) else getattr(item, "election_id", None)
+                if item_pid == proposal_id or item_eid == proposal_id:
+                    election = item
+                    break
+            if election is not None:
+                break
+
+    if election is None:
+        if isinstance(proposals, dict) and proposal_id in proposals:
+            prop = proposals[proposal_id]
+            prop_status = str(getattr(prop, "status", prop.get("status") if isinstance(prop, dict) else "")).lower()
+            return False, f"proposal '{proposal_id}' is not passed (status={prop_status or 'unknown'})"
+        return False, f"proposal/election '{proposal_id}' not found"
+
+    if isinstance(election, dict):
+        status = str(election.get("status", "")).lower()
+        outcome = election.get("result") or election.get("outcome")
+    else:
+        status = str(getattr(election, "status", "")).lower()
+        outcome = getattr(election, "result", None) or getattr(election, "outcome", None)
+
+    if status in ("passed", "early_passed"):
+        return True, ""
+    if status in ("finished", "completed"):
+        if isinstance(outcome, dict):
+            if outcome.get("passed") is True or outcome.get("early_passed") is True:
+                return True, ""
+        elif isinstance(outcome, str) and outcome.lower() in ("passed", "early_passed", "approved"):
+            return True, ""
+        elif callable(getattr(election, "tally", None)):
+            tally_res = election.tally()
+            if (
+                isinstance(tally_res, dict)
+                and tally_res.get("valid", True)
+                and tally_res.get("passed") is True
+                and not tally_res.get("early_rejected")
+            ):
+                return True, ""
+    return False, f"proposal/election '{proposal_id}' is not passed (status={status or 'unknown'})"
 
 
 @tool
@@ -120,6 +310,10 @@ async def submit_code_fix(file_path: str, new_content: str, explanation: str) ->
     from datetime import datetime
     from pathlib import Path
 
+    blocked = _check_code_write_tool_allowed("submit_code_fix")
+    if blocked:
+        return blocked
+
     # Absolute path: project_root/backend/data/code_updates/pending.json
     PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
     WATCH_SETTING = str(PROJECT_ROOT / "data" / "code_updates" / "pending.json")
@@ -168,6 +362,10 @@ async def repair_code(issue_description: str) -> str:
     try:
         import asyncio
         import os
+
+        blocked = _check_code_write_tool_allowed("repair_code")
+        if blocked:
+            return blocked
 
         from app.services.agent_service import agent_service
 
@@ -308,31 +506,71 @@ async def read_community_rules() -> str:
 
 
 @tool
-async def update_system_parameter(parameter_path: str, value: str) -> str:
+async def update_system_parameter(
+    parameter_path: str, value: str, proposal_id: str | None = None
+) -> str:
     """
     Update a system parameter in the community rules.
     Args:
-        parameter_path: Dot-notation path (e.g., 'organization.group_size.max')
-        value: New value (string, will be parsed to int/float if possible)
+        parameter_path: Dot-notation path (e.g., 'organization.group_size.max').
+                        Object arrays are addressed by numeric index
+                        (e.g., 'general_rules.0.title'); a terminal array segment
+                        performs an id-based upsert when value is a JSON object.
+        value: New value (string, will be parsed to int/float/bool/JSON if possible)
+        proposal_id: Optional passed governance proposal/election ID (required for SYSTEM_INTERNAL origin).
     """
+    origin = get_current_origin()
+    if origin == ExecutionOrigin.P2P_PEER:
+        return format_blocked_message(
+            PolicyDecision(
+                allowed=False,
+                origin=origin,
+                tool_name="update_system_parameter",
+                reason="blocked_high_risk_tool:update_system_parameter",
+            )
+        )
+    if origin == ExecutionOrigin.SYSTEM_INTERNAL:
+        pid = (proposal_id or "").strip()
+        if not pid:
+            return "Error: SYSTEM_INTERNAL parameter updates require a passed proposal_id."
+        ok, reason = _verify_passed_proposal(pid)
+        if not ok:
+            return f"Error: SYSTEM_INTERNAL parameter update rejected ({reason})."
+
     # Simple type inference
     try:
-        if value.lower() == "true":
-            parsed_value = True
-        elif value.lower() == "false":
-            parsed_value = False
-        elif "." in value and value.replace(".", "", 1).isdigit():
-            parsed_value = float(value)
-        elif value.isdigit():
-            parsed_value = int(value)
-        else:
+        parsed_value: object = value
+        try:
+            if value.lower() == "true":
+                parsed_value = True
+            elif value.lower() == "false":
+                parsed_value = False
+            elif value.lower() == "null":
+                parsed_value = None
+            elif "." in value and value.replace(".", "", 1).isdigit():
+                parsed_value = float(value)
+            elif value.isdigit():
+                parsed_value = int(value)
+            else:
+                # [FIX-6] Structured values (rules / lists) previously fell through to
+                # the raw string branch, so a JSON object was persisted as a *string*
+                # and silently corrupted the target array. Attempt JSON first.
+                stripped = value.strip()
+                if stripped[:1] in ("{", "["):
+                    try:
+                        parsed_value = json.loads(stripped)
+                    except ValueError:
+                        parsed_value = value
+                else:
+                    parsed_value = value
+        except AttributeError:
             parsed_value = value
 
         success = community_config.update_parameter(parameter_path, parsed_value)
         if success:
             return f"Successfully updated {parameter_path} to {parsed_value}"
         else:
-            return f"Failed to update {parameter_path}"
+            return f"Failed to update {parameter_path}: {community_config.last_error or 'rejected'}"
     except Exception as e:
         return f"Error updating parameter: {e!s}"
 
@@ -1433,6 +1671,7 @@ AGENT_TOOLS = [
     submit_aip_review_card,
     run_aip_sandbox_test,
     submit_aip_pr,
+    pull_github_updates,
     configure_p2p_processing_mode,
 ] + TASK_TOOLS
 

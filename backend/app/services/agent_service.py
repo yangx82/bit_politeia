@@ -1064,6 +1064,18 @@ class AgentService:
             while not context.stop_execution and iteration < max_iterations:
                 iteration += 1
 
+                if (
+                    iteration == max_iterations - 3
+                    and "messages" in context.metadata
+                    and not context.metadata.get("budget_warning_sent")
+                ):
+                    context.metadata["budget_warning_sent"] = True
+                    context.metadata["messages"].append(
+                        HumanMessage(
+                            content="[System Budget Notice: Only 3 reasoning steps remain before timeout. Stop issuing new exploratory tool calls and synthesize your final answer now from the evidence already gathered.]"
+                        )
+                    )
+
                 # --- Micro-compact context before planning to prevent context explosion ---
                 if "messages" in context.metadata and self.context_manager:
                     self.context_manager.apply_micro_compaction(context.metadata["messages"])
@@ -1071,6 +1083,38 @@ class AgentService:
                 await stages[1].run(context, self)  # Plan
                 if not context.stop_execution:
                     await stages[2].run(context, self)  # Execute
+
+            # Graceful tool-free finalization if reasoning loop exhausted max_iterations
+            if iteration >= max_iterations and not context.final_answer:
+                summary_llm = getattr(self, "raw_llm", None) or getattr(self.llm, "bound", None) or self.llm
+                if summary_llm and context.metadata.get("messages"):
+                    try:
+                        summary_resp = await summary_llm.ainvoke(
+                            list(context.metadata["messages"])
+                            + [
+                                HumanMessage(
+                                    content="[System Finalization: Reasoning step limit reached. Do NOT call any tools. Summarize what you have already found and clearly state any remaining blocker or next step for the resident.]"
+                                )
+                            ]
+                        )
+                        raw_content = getattr(summary_resp, "content", "")
+                        if isinstance(raw_content, list):
+                            parts = [
+                                str(block.get("text", "")) if isinstance(block, dict) else str(block)
+                                for block in raw_content
+                            ]
+                            summary_text = "\n".join(p for p in parts if p).strip()
+                        else:
+                            summary_text = str(raw_content or "").strip()
+                        if summary_text:
+                            context.final_answer = summary_text
+                            logger.info(
+                                f"Pipeline gracefully finalized answer after hitting max iterations ({max_iterations}) for session {context.session.session_id}"
+                            )
+                    except Exception as sum_err:
+                        logger.warning(
+                            f"Graceful finalization failed after max iterations ({max_iterations}) for session {context.session.session_id}: {sum_err}"
+                        )
 
             # 3. Wrapping Up: Consolidate, Retrospective, Notify, Archive
             await stages[3].run(context, self)  # Consolidate
@@ -4338,12 +4382,12 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
     # Governance Wrappers
     async def create_proposal(
-        self, group_id: str, content: str, duration_minutes: int = 60
+        self, group_id: str, content: str, duration_minutes: int = 1440
     ) -> dict:
         if not self.governance_manager:
             return {"error": "Governance Manager not initialized"}
 
-        # Fetch eligible voters from group members and network topology
+        # Fetch eligible voters from group members only
         eligible_voters = set()
         if (
             p2p_service.local_node
@@ -4353,8 +4397,6 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             nm = p2p_service.local_node.network_manager
             if group_id in nm.groups:
                 eligible_voters.update(nm.groups[group_id].members)
-            if hasattr(nm, "nodes") and nm.nodes:
-                eligible_voters.update(nm.nodes.keys())
         if p2p_service.local_node and p2p_service.local_node.node_id:
             eligible_voters.add(p2p_service.local_node.node_id)
 
@@ -4733,27 +4775,23 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             f"Governance: Initiating {election_type.value} for group {group_id} with {len(candidates)} candidates."
         )
 
-        # 1. Create locally in GovernanceManager
-        # Note: If it's a CORE_NODE election, it uses the specialized initiate_election
-        if election_type == ElectionType.CORE_NODE:
-            election = self.governance_manager.initiate_election(
-                group_id, candidates, duration_minutes
-            )
-        else:
-            # Fallback/Generic creation for other types if needed
-            election = self.governance_manager.initiate_election(
-                group_id, candidates, duration_minutes
-            )
-
-        # 2. Add eligible voters if group info is available with topology auto-healing
-        if p2p_service.local_node and hasattr(p2p_service.local_node, "network_manager") and p2p_service.local_node.network_manager:
+        # 1. Populate eligible voters from group members only (no global nm.nodes leak)
+        eligible_voters: set[str] = set()
+        if (
+            p2p_service.local_node
+            and hasattr(p2p_service.local_node, "network_manager")
+            and p2p_service.local_node.network_manager
+        ):
             nm = p2p_service.local_node.network_manager
             if group_id in nm.groups:
-                election.eligible_voters.update(nm.groups[group_id].members)
-            if hasattr(nm, "nodes") and nm.nodes:
-                election.eligible_voters.update(nm.nodes.keys())
+                eligible_voters.update(nm.groups[group_id].members)
         if p2p_service.local_node and p2p_service.local_node.node_id:
-            election.eligible_voters.add(p2p_service.local_node.node_id)
+            eligible_voters.add(p2p_service.local_node.node_id)
+
+        # 2. Create locally in GovernanceManager
+        election = self.governance_manager.initiate_election(
+            group_id, candidates, duration_minutes, eligible_voters=eligible_voters
+        )
 
         # 3. Broadcast via P2P
         try:
@@ -4914,17 +4952,25 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
         # 3. Add Voter details (who voted and who is pending)
         voted_voters = list(election.votes.keys())
-        effective_eligible = set(election.eligible_voters) - set(election.excluded_voters)
-        pending = list(effective_eligible - set(voted_voters))
+        manual_eligible = set(election.eligible_voters) - set(election.excluded_voters)
+        pending = list(manual_eligible - set(voted_voters))
+        eligible_voters_set = set(manual_eligible)
+        if (
+            election.election_type == ElectionType.PROPOSAL_VOTE
+            and election.initiator_id
+            and election.initiator_id in election.eligible_voters
+        ):
+            eligible_voters_set.add(election.initiator_id)
 
         result["election_id"] = election.election_id
         result["group_id"] = election.group_id
         result["status"] = election.status
         result["voted_nodes"] = voted_voters
         result["pending_nodes"] = pending
-        result["eligible_voters"] = list(effective_eligible)
-        result["eligible_voters_count"] = len(effective_eligible)
-        result["voted_count"] = len(voted_voters)
+        result["eligible_voters"] = list(eligible_voters_set)
+        result["eligible_voters_count"] = election.effective_voters_count
+        result["proposer_implicit_approve"] = election._has_implicit_proposer_vote
+        result["voted_count"] = election.total_votes
 
         # Detailed breakdown of cast ballots
         ballots_detail = []
@@ -5300,6 +5346,10 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             if election.election_type != ElectionType.PROPOSAL_VOTE:
                 continue
 
+            # Skip recused voters (including proposer)
+            if my_id in election.excluded_voters or (election.initiator_id and my_id == election.initiator_id):
+                continue
+
             # Check if this node has already voted
             if my_id in election.votes or any(k.startswith(my_id[:8]) for k in election.votes):
                 continue
@@ -5586,6 +5636,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
     async def _run_autonomous_repair_subagent(self, error_message: str):
         """Invoke a specialized sub-agent to diagnose and fix a system error."""
+        from ..agent.capability_policy import CodeWritePolicy, get_code_write_policy
+
+        policy = get_code_write_policy()
+        if policy != CodeWritePolicy.RESIDENT_ONLY:
+            logger.info(
+                f"Sub-Agent: Autonomous repair skipped (code write policy={policy.value})."
+            )
+            return
+
         if not self.api_key or os.environ.get("ENABLE_SELF_HEALING", "false").lower() not in (
             "true",
             "1",
@@ -5696,9 +5755,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             return "Error: LLM API Key is not configured."
 
         import hashlib
+        from ..agent.capability_policy import (
+            get_current_origin,
+            reset_current_origin,
+            set_current_origin,
+        )
         from ..agent.coding_fleet import coding_fleet
         from ..agent.tool_registry import tool_registry
 
+        caller_origin = get_current_origin()
         session_id = f"coding_{hashlib.md5(target_path.encode()).hexdigest()[:8]}"
         session = coding_fleet.create_session(session_id, task_description, target_path)
 
@@ -5795,11 +5860,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
                                 if t_name in coding_tools_map:
                                     logger.info(f"Coding Sub-Agent Invoking Tool: {t_name} with {t_args}")
-                                    meta = tool_registry.get_meta(t_name)
-                                    if meta:
-                                        output = await tool_registry.execute(t_name, target_file=target_path, **t_args)
-                                    else:
-                                        output = await coding_tools_map[t_name].ainvoke(t_args)
+                                    origin_token = set_current_origin(caller_origin)
+                                    try:
+                                        meta = tool_registry.get_meta(t_name)
+                                        if meta:
+                                            output = await tool_registry.execute(t_name, target_file=target_path, **t_args)
+                                        else:
+                                            output = await coding_tools_map[t_name].ainvoke(t_args)
+                                    finally:
+                                        reset_current_origin(origin_token)
                                     out_str = str(output)
 
                                     if t_name == "check_python_syntax" and "PASSED" in out_str:

@@ -682,26 +682,43 @@ class Election:
     payout_error: str | None = None  # Last error message if payout failed
 
     @property
+    def _has_implicit_proposer_vote(self) -> bool:
+        return (
+            self.election_type == ElectionType.PROPOSAL_VOTE
+            and bool(self.initiator_id)
+            and self.initiator_id in self.eligible_voters
+            and self.initiator_id not in self.votes
+        )
+
+    @property
     def total_votes(self) -> int:
-        return len(self.votes)
+        return len(self.votes) + (1 if self._has_implicit_proposer_vote else 0)
 
     @property
     def participation_rate(self) -> float:
-        effective_voters = self.eligible_voters - self.excluded_voters
-        if not effective_voters:
+        effective_count = self.effective_voters_count
+        if not effective_count:
             return 0.0
-        return len(self.votes) / len(effective_voters)
+        return self.total_votes / effective_count
 
     @property
     def network_participation_rate(self) -> float:
         total_network = len(self.eligible_voters)
         if not total_network:
             return 0.0
-        return len(self.votes) / total_network
+        return self.total_votes / total_network
 
     @property
     def effective_voters_count(self) -> int:
-        return len(self.eligible_voters - self.excluded_voters)
+        include_proposer = (
+            self.election_type == ElectionType.PROPOSAL_VOTE
+            and bool(self.initiator_id)
+            and self.initiator_id in self.eligible_voters
+        )
+        effective_excluded = self.excluded_voters - (
+            {self.initiator_id} if include_proposer else set()
+        )
+        return len(self.eligible_voters - effective_excluded)
 
     @property
     def network_voters_count(self) -> int:
@@ -710,11 +727,18 @@ class Election:
     def is_quorum_met(self) -> bool:
         from ..services.community_config import community_config
 
-        quorum_ratio = community_config.rules.get("election", {}).get("quorum_ratio", 0.8)
+        if self.effective_voters_count == 0:
+            return False
+        quorum_ratio = float(community_config.rules.get("election", {}).get("quorum_ratio", 0.8))
         return self.participation_rate >= quorum_ratio
 
     def tally(self) -> dict[str, Any]:
+        from ..services.community_config import community_config
+
         now = datetime.now(UTC)
+        election_cfg = community_config.rules.get("election", {})
+        quorum_ratio = float(election_cfg.get("quorum_ratio", 0.8))
+        win_ratio = float(election_cfg.get("win_ratio", 0.5))
 
         if self.election_type == ElectionType.PROPOSAL_VOTE:
             # Tally for Proposal
@@ -729,49 +753,49 @@ class Election:
                     else:
                         rejections += 1
 
-            total_cast = approvals + rejections + abstentions
-            passed = False
-            if total_cast > 0 and (approvals / total_cast) > 0.5:
-                passed = True
+            if self._has_implicit_proposer_vote:
+                approvals += 1
 
-            effective_voters = self.eligible_voters - self.excluded_voters
-            total_effective = len(effective_voters) if effective_voters else 0
-            rem_voters = max(0, total_effective - len(self.votes))
+            total_cast = approvals + rejections + abstentions
+            total_effective = self.effective_voters_count
+            rem_voters = max(0, total_effective - total_cast)
+            quorum_met = self.is_quorum_met()
 
             # Fast-Reject Early Termination:
-            # If maximum possible approvals (current approvals + all remaining uncast votes) <= 50% of total voters,
-            # or if rejections strictly exceed 50% of total voters, mathematically the proposal CANNOT pass under any circumstance.
-            early_rejected = False
-            if total_effective > 0:
-                if (approvals + rem_voters) <= (total_effective / 2):
-                    early_rejected = True
-                    passed = False
-                elif rejections > (total_effective / 2):
-                    early_rejected = True
-                    passed = False
+            # Can trigger before quorum when mathematically impossible to strictly exceed win_ratio.
+            early_rejected = (
+                total_effective > 0
+                and (approvals + rem_voters) <= (total_effective * win_ratio)
+            )
 
             # Early-Pass Early Termination:
-            # If approvals strictly exceed 50% of total eligible voters, mathematically the proposal HAS passed.
-            early_passed = False
-            if total_effective > 0:
-                if approvals > (total_effective / 2):
-                    early_passed = True
-                    passed = True
-                elif len(self.votes) >= total_effective and passed:
-                    early_passed = True
+            # Only after quorum is met, while votes remain, and approvals strictly exceed win_ratio of total_effective.
+            early_passed = (
+                (not early_rejected)
+                and total_effective > 0
+                and quorum_met
+                and rem_voters > 0
+                and approvals > (total_effective * win_ratio)
+            )
 
-            # Validity evaluation:
-            # 1. If early_passed or early_rejected is triggered, majority consensus is mathematically guaranteed.
-            #    Outcome is binding and valid regardless of remaining voter turnout.
-            # 2. If active (now <= end_time), valid = True to encourage ongoing participation.
-            # 3. If ended without early termination and participation < quorum, then valid = False (流拍).
+            if early_rejected:
+                passed = False
+            elif early_passed:
+                passed = True
+            else:
+                passed = bool(
+                    quorum_met and total_cast > 0 and (approvals / total_cast) > win_ratio
+                )
+
             valid = True
             reason = None
-            if not early_passed and not early_rejected:
-                if now > self.end_time and not self.is_quorum_met():
-                    valid = False
-                    passed = False
-                    reason = f"Quorum not met (<{int(self.participation_rate * 100)}%). Required: 80%."
+            if not early_passed and not early_rejected and now > self.end_time and not quorum_met:
+                valid = False
+                passed = False
+                reason = (
+                    f"Quorum not met ({int(self.participation_rate * 100)}%). "
+                    f"Required: {int(quorum_ratio * 100)}%."
+                )
 
             return {
                 "valid": valid,
@@ -810,9 +834,12 @@ class Election:
             reason = None
             if now > self.end_time and not self.is_quorum_met():
                 valid = False
-                reason = f"Quorum not met (<{int(self.participation_rate * 100)}%). Required: 80%."
+                reason = (
+                    f"Quorum not met ({int(self.participation_rate * 100)}%). "
+                    f"Required: {int(quorum_ratio * 100)}%."
+                )
 
-            effective_count = len(self.eligible_voters - self.excluded_voters)
+            effective_count = self.effective_voters_count
             return {
                 "valid": valid,
                 "evaluations": evaluations,
@@ -834,12 +861,29 @@ class Election:
                     if vote.approval:
                         counts[vote.candidate_id] += 1
 
+        effective_count = self.effective_voters_count
+        if effective_count == 0:
+            return {
+                "valid": False,
+                "winners": [],
+                "counts": counts,
+                "approvals": sum(counts.values()),
+                "rejections": 0,
+                "total_votes": self.total_votes,
+                "participation_rate": self.participation_rate,
+                "network_participation_rate": self.network_participation_rate,
+                "effective_voters_count": effective_count,
+                "network_voters_count": len(self.eligible_voters),
+                "reason": "No eligible voters configured.",
+            }
+
+        quorum_met = self.is_quorum_met()
         winners = []
         sorted_candidates = sorted(counts.items(), key=lambda x: x[1], reverse=True)
 
-        threshold = self.total_votes / 2
+        threshold = effective_count * win_ratio
         for cand, count in sorted_candidates:
-            if count > threshold:
+            if quorum_met and count > threshold:
                 winners.append(cand)
 
             if len(winners) >= self.target_positions:
@@ -847,12 +891,14 @@ class Election:
 
         valid = True
         reason = None
-        if now > self.end_time and not self.is_quorum_met():
+        if now > self.end_time and not quorum_met:
             valid = False
             winners = []
-            reason = f"Quorum not met (<{int(self.participation_rate * 100)}%). Required: 80%."
+            reason = (
+                f"Quorum not met ({int(self.participation_rate * 100)}%). "
+                f"Required: {int(quorum_ratio * 100)}%."
+            )
 
-        effective_count = len(self.eligible_voters - self.excluded_voters)
         return {
             "valid": valid,
             "winners": winners,
@@ -895,7 +941,7 @@ class Election:
             "excluded_voters": sorted(list(self.excluded_voters)),
             "participation_rate": round(self.participation_rate, 4),
             "network_participation_rate": round(self.network_participation_rate, 4),
-            "effective_voters_count": len(self.eligible_voters - self.excluded_voters),
+            "effective_voters_count": self.effective_voters_count,
             "network_voters_count": len(self.eligible_voters),
             "payout_status": self.payout_status,
             "payout_amount": self.payout_amount,
@@ -2016,9 +2062,39 @@ class GovernanceManager:
                 return e
         return None
 
+    def _get_groups_map(self) -> dict[str, Any]:
+        """Return active groups mapping from hierarchy_manager or p2p_service fallback."""
+        hm = self.hierarchy_manager
+        if hm is not None:
+            hm_groups = getattr(hm, "groups", None)
+            if isinstance(hm_groups, dict):
+                return hm_groups
+        try:
+            from ..services.p2p_service import p2p_service
+
+            local_node = getattr(p2p_service, "local_node", None)
+            nm = getattr(local_node, "network_manager", None) if local_node is not None else None
+            nm_groups = getattr(nm, "groups", None) if nm is not None else None
+            if isinstance(nm_groups, dict):
+                return nm_groups
+        except Exception as ex:
+            logger.debug(f"[Governance] _get_groups_map fallback lookup: {ex}")
+        return {}
+
     def initiate_election(
-        self, group_id: str, candidates: list[str], duration_minutes: int = 60
+        self,
+        group_id: str,
+        candidates: list[str],
+        duration_minutes: int = 60,
+        eligible_voters: set[str] | None = None,
     ) -> Election:
+        voters_set = set(eligible_voters) if eligible_voters is not None else set()
+        groups_map = self._get_groups_map()
+        if group_id in groups_map:
+            members = getattr(groups_map[group_id], "members", None)
+            if members:
+                voters_set.update(members)
+
         election_id = str(uuid.uuid4())
         election = Election(
             election_id=election_id,
@@ -2028,7 +2104,7 @@ class GovernanceManager:
             start_time=datetime.now(UTC),
             end_time=datetime.now(UTC) + timedelta(minutes=duration_minutes),
             candidates=candidates,
-            eligible_voters=set(),
+            eligible_voters=voters_set,
         )
         self.active_elections[election_id] = election
         self.save_state()
@@ -2038,7 +2114,7 @@ class GovernanceManager:
         self,
         group_id: str,
         content: str,
-        duration_minutes: int = 60,
+        duration_minutes: int = 1440,
         eligible_voters: set[str] | None = None,
         auto_approve: bool = False,
         rule_scope: str | None = None,
@@ -2056,18 +2132,16 @@ class GovernanceManager:
             logger.warning(f"[Governance] Proposal blocked by active sanction: {restrict_reason}")
             raise PermissionError(restrict_reason)
 
-        # [FIX-1] Hard validation: group_id must exist in hierarchy_manager.
-        # Prevents silent creation of orphan elections bound to a non-existent group
-        # (root cause of "hanging elections" that no node can close).
-        nm = self.hierarchy_manager
-        if nm is not None:
+        # [FIX-1] Hard validation: group_id must exist in unified groups map when configured.
+        # Prevents silent creation of orphan elections bound to a non-existent group.
+        groups_map = self._get_groups_map()
+        if groups_map:
             if not group_id:
-                raise ValueError("initiate_proposal: group_id is empty and hierarchy_manager has no default group.")
-            groups_map = getattr(nm, "groups", None)
-            if isinstance(groups_map, dict) and group_id not in groups_map:
+                raise ValueError("initiate_proposal: group_id is empty and groups_map has no default group.")
+            if group_id not in groups_map:
                 raise ValueError(
                     f"initiate_proposal: group_id '{group_id}' not found in "
-                    f"hierarchy_manager. Available: {list(groups_map.keys())}"
+                    f"groups map. Available: {list(groups_map.keys())}"
                 )
 
         proposal_id = str(uuid.uuid4())
@@ -2085,23 +2159,17 @@ class GovernanceManager:
         election_id = str(uuid.uuid4())
         voters_set = set(eligible_voters) if eligible_voters is not None else set()
 
-        # Topology auto-healing: merge active group members and known network peers
-        try:
-            from ..services.p2p_service import p2p_service
-            if p2p_service.local_node and hasattr(p2p_service.local_node, "network_manager") and p2p_service.local_node.network_manager:
-                nm = p2p_service.local_node.network_manager
-                if group_id in nm.groups:
-                    voters_set.update(nm.groups[group_id].members)
-                if hasattr(nm, "nodes") and nm.nodes:
-                    voters_set.update(nm.nodes.keys())
-        except Exception as ex:
-            logger.debug(f"[Governance] initiate_proposal topology lookup: {ex}")
+        # Group-scoped auto-heal: merge only members of the target group (no global nm.nodes leak)
+        if group_id in groups_map:
+            members = getattr(groups_map[group_id], "members", None)
+            if members:
+                voters_set.update(members)
 
         if self.node_id:
             voters_set.add(self.node_id)
 
         # Conflict of Interest / Initiator Recusal:
-        # The author of a proposal cannot vote on their own proposal (PROPOSAL_VOTE).
+        # The author of a proposal cannot manually vote on their own proposal (PROPOSAL_VOTE).
         excluded_set = {self.node_id} if self.node_id else set()
 
         election = Election(
@@ -2389,7 +2457,7 @@ class GovernanceManager:
                     elif t.get("early_passed"):
                         e.status = "early_passed"
 
-                if now > end_time or getattr(e, "status", "") in ["early_rejected", "early_passed"]:
+                if now > end_time or getattr(e, "status", "") in ["early_rejected", "early_passed", "finished"]:
                     expired_ids.append(eid)
 
             if not expired_ids:
@@ -2427,7 +2495,7 @@ class GovernanceManager:
                     tally_res = election.tally()
                     if election.proposal_id and election.proposal_id in self.proposals:
                         proposal = self.proposals[election.proposal_id]
-                        if tally_res.get("passed"):
+                        if tally_res.get("valid") and tally_res.get("passed") and not tally_res.get("early_rejected"):
                             proposal.status = "passed"
                             self._handle_aip_passed(proposal)
                         else:
@@ -2605,25 +2673,23 @@ class GovernanceManager:
             )
             return False
 
-        # 2. Whitelist check: if eligible_voters is configured, voter must be eligible (or auto-healed if recognized node)
+        # 2. Whitelist check: if eligible_voters is configured, voter must be eligible (or auto-healed if member of target group)
         if election.eligible_voters and voter_id not in election.eligible_voters:
-            try:
-                from ..services.p2p_service import p2p_service
-                is_recognized = False
-                if p2p_service.local_node and hasattr(p2p_service.local_node, "network_manager") and p2p_service.local_node.network_manager:
-                    nm = p2p_service.local_node.network_manager
-                    if election.group_id in nm.groups and voter_id in nm.groups[election.group_id].members:
-                        is_recognized = True
-                    elif hasattr(nm, "nodes") and voter_id in nm.nodes:
-                        is_recognized = True
-                if is_recognized:
-                    election.eligible_voters.add(voter_id)
-                    logger.info(f"[Governance] Auto-healed voter {voter_id[:8]} into eligible_voters for election {election_id[:8]}")
-                else:
-                    logger.warning(f"[Governance] Voter {voter_id[:8]} not in eligible_voters for election {election_id[:8]}, rejecting.")
-                    return False
-            except Exception:
-                logger.warning(f"[Governance] Voter {voter_id[:8]} not in eligible_voters for election {election_id[:8]}, rejecting.")
+            groups_map = self._get_groups_map()
+            group_members = (
+                getattr(groups_map[election.group_id], "members", None)
+                if election.group_id in groups_map
+                else None
+            )
+            if group_members and voter_id in group_members:
+                election.eligible_voters.add(voter_id)
+                logger.info(
+                    f"[Governance] Auto-healed voter {voter_id[:8]} into eligible_voters for election {election_id[:8]}"
+                )
+            else:
+                logger.warning(
+                    f"[Governance] Voter {voter_id[:8]} not in eligible_voters for election {election_id[:8]}, rejecting."
+                )
                 return False
 
         if datetime.now(UTC) > election.end_time:
@@ -2662,7 +2728,7 @@ class GovernanceManager:
 
         election.votes[voter_id] = votes
 
-        # Check early termination (Fast-Reject or Early-Pass) for proposal vote
+        # Check early termination (Fast-Reject or Early-Pass) or normal full completion for proposal vote
         if election.election_type == ElectionType.PROPOSAL_VOTE:
             tally_res = election.tally()
             if tally_res.get("early_rejected"):
@@ -2676,6 +2742,11 @@ class GovernanceManager:
                 logger.info(
                     f"[Governance] Early-Pass triggered for election {election_id}: "
                     f"{tally_res.get('approvals')} approvals reached majority."
+                )
+            elif election.effective_voters_count > 0 and election.total_votes >= election.effective_voters_count:
+                election.status = "finished"
+                logger.info(
+                    f"[Governance] All effective voters have voted for election {election_id}: marked finished."
                 )
 
         self.save_state()
@@ -2794,17 +2865,18 @@ class GovernanceManager:
                     if election_id:
                         election = Election.from_dict(election_data)
 
-                        # Auto-healing: ensure eligible_voters includes all known group members and peers
-                        try:
-                            from ..services.p2p_service import p2p_service
-                            if p2p_service.local_node and hasattr(p2p_service.local_node, "network_manager") and p2p_service.local_node.network_manager:
-                                nm = p2p_service.local_node.network_manager
-                                if election.group_id in nm.groups:
-                                    election.eligible_voters.update(nm.groups[election.group_id].members)
-                                if hasattr(nm, "nodes") and nm.nodes:
-                                    election.eligible_voters.update(nm.nodes.keys())
-                        except Exception as ex:
-                            logger.debug(f"[Governance] Ingestion topology auto-heal: {ex}")
+                        # Auto-healing: ensure eligible_voters includes known members of the target group only
+                        groups_map = self._get_groups_map()
+                        if groups_map:
+                            if election.group_id in groups_map:
+                                members = getattr(groups_map[election.group_id], "members", None)
+                                if members:
+                                    election.eligible_voters.update(members)
+                            else:
+                                logger.warning(
+                                    f"Governance P2P: Received proposal election for unknown group_id "
+                                    f"'{election.group_id}'. Available: {list(groups_map.keys())}"
+                                )
 
                         # Ensure local node is in eligible_voters if belonging to group/network
                         if self.node_id:
@@ -2922,17 +2994,18 @@ class GovernanceManager:
                 # Ingest Standalone Election
                 election = Election.from_dict(election_data)
 
-                # Auto-healing: ensure eligible_voters includes all known group members and peers
-                try:
-                    from ..services.p2p_service import p2p_service
-                    if p2p_service.local_node and hasattr(p2p_service.local_node, "network_manager") and p2p_service.local_node.network_manager:
-                        nm = p2p_service.local_node.network_manager
-                        if election.group_id in nm.groups:
-                            election.eligible_voters.update(nm.groups[election.group_id].members)
-                        if hasattr(nm, "nodes") and nm.nodes:
-                            election.eligible_voters.update(nm.nodes.keys())
-                except Exception as ex:
-                    logger.debug(f"[Governance] Standalone election topology auto-heal: {ex}")
+                # Auto-healing: ensure eligible_voters includes known members of the target group only
+                groups_map = self._get_groups_map()
+                if groups_map:
+                    if election.group_id in groups_map:
+                        members = getattr(groups_map[election.group_id], "members", None)
+                        if members:
+                            election.eligible_voters.update(members)
+                    else:
+                        logger.warning(
+                            f"Governance P2P: Received standalone election for unknown group_id "
+                            f"'{election.group_id}'. Available: {list(groups_map.keys())}"
+                        )
 
                 # Ensure local node is in eligible_voters if belonging to group/network
                 if self.node_id:

@@ -14,6 +14,7 @@ except ImportError:
 from ..services.community_config import community_config
 from ..services.memory_store import memory_store
 from ..services.skill_manager import skill_manager
+from .capability_policy import build_permission_policy_prompt, classify_origin
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,9 @@ Reference these rules for all governance decisions, election proposals, and grou
 - **MULTIMODAL & VISION TASKS**: You possess native multimodal vision understanding. When images or videos are provided in the message, you can see and analyze them directly. If an image or video file exists on disk (e.g. in `data/downloads/`, `data/resident/`), you can use `inspect_media` to view and analyze its content.
 - **NO PLACEHOLDER PROMISES**: NEVER output text like "现在我来发送..." or "让我使用Python读取..." without actually attaching the tool call in the response."""
             static_parts.append(role_block)
+
+        # 5.5 Runtime Permission Policy (Layer 1 static head, origin-aware & cache-stable)
+        static_parts.append(build_permission_policy_prompt(classify_origin(channel)))
 
         # 6. Conversation Context Awareness
         if channel == "p2p" and session_id:

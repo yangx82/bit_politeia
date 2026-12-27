@@ -498,20 +498,66 @@ def test_capability_policy_origin_classification():
     assert classify_origin(None) == ExecutionOrigin.P2P_PEER
 
 
-def test_capability_policy_blocks_high_risk_and_sensitive_reads():
+def test_capability_policy_blocks_high_risk_and_sensitive_reads(monkeypatch):
     all_blocked = (
         BLOCKED_P2P_SHELL_TOOLS
         | BLOCKED_P2P_FILE_WRITE_TOOLS
         | BLOCKED_P2P_FINANCIAL_TOOLS
         | BLOCKED_P2P_CONFIG_TOOLS
     )
+    path_write_tools = {"write_file", "edit_file", "copy_files", "move_files"}
+    code_write_tools = {"create_tool", "repair_code", "submit_code_fix"}
+
+    def _sample_args(tool_name: str, target: str) -> dict:
+        if tool_name in ("write_file", "edit_file"):
+            return {"path": target}
+        if tool_name == "copy_files":
+            return {"source": "data/resident/src.txt", "destination": target}
+        if tool_name == "move_files":
+            return {"source": target, "destination": target}
+        if tool_name == "execute_shell_command":
+            return {"command": "echo ok"}
+        return {}
+
+    # 1. Default readonly mode
+    monkeypatch.delenv("AGENT_CODE_WRITE_POLICY", raising=False)
     for tool_name in all_blocked:
         decision = evaluate_tool_access(ExecutionOrigin.P2P_PEER, tool_name, {})
         assert decision.allowed is False, f"{tool_name} should be blocked for P2P_PEER"
         assert "[PolicyBlocked]" in format_blocked_message(decision)
-        # Allowed for resident / system_internal
+
+        if tool_name in path_write_tools:
+            ws_args = _sample_args(tool_name, "data/resident/sample.txt")
+            prot_args = _sample_args(tool_name, "backend/app/sample.py")
+            assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, ws_args).allowed is True
+            assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, ws_args).allowed is True
+            assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, prot_args).allowed is False
+            assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, prot_args).allowed is False
+        elif tool_name in code_write_tools:
+            assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, {}).allowed is False
+            assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, {}).allowed is False
+        elif tool_name == "update_system_parameter":
+            assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, {}).allowed is True
+            assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, {}).allowed is False
+            assert evaluate_tool_access(
+                ExecutionOrigin.SYSTEM_INTERNAL, tool_name, {"proposal_id": "prop_1"}
+            ).allowed is True
+        else:
+            args = _sample_args(tool_name, "data/resident/sample.txt")
+            assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, args).allowed is True
+            assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, args).allowed is True
+
+    # 2. resident_only mode unlocks code writes for RESIDENT only (P2P & SYSTEM_INTERNAL remain restricted)
+    monkeypatch.setenv("AGENT_CODE_WRITE_POLICY", "resident_only")
+    for tool_name in path_write_tools:
+        prot_args = _sample_args(tool_name, "backend/app/sample.py")
+        assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, prot_args).allowed is True
+        assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, prot_args).allowed is False
+        assert evaluate_tool_access(ExecutionOrigin.P2P_PEER, tool_name, prot_args).allowed is False
+    for tool_name in code_write_tools:
         assert evaluate_tool_access(ExecutionOrigin.RESIDENT, tool_name, {}).allowed is True
-        assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, {}).allowed is True
+        assert evaluate_tool_access(ExecutionOrigin.SYSTEM_INTERNAL, tool_name, {}).allowed is False
+        assert evaluate_tool_access(ExecutionOrigin.P2P_PEER, tool_name, {}).allowed is False
 
     # Heuristic variants & sensitive read-prefix tools
     for tool_name in (
@@ -529,8 +575,16 @@ def test_capability_policy_blocks_high_risk_and_sensitive_reads():
             f"{tool_name} should be blocked for P2P_PEER"
         )
 
-    # Safe community & read-only tools allowed
-    for tool_name in ("send_p2p_message", "ask_resident", "cast_vote", "submit_proposal", "submit_review_card", "search_web"):
+    # Safe community & read-only tools allowed (including pull_github_updates)
+    for tool_name in (
+        "send_p2p_message",
+        "ask_resident",
+        "cast_vote",
+        "submit_proposal",
+        "submit_review_card",
+        "search_web",
+        "pull_github_updates",
+    ):
         assert evaluate_tool_access(ExecutionOrigin.P2P_PEER, tool_name, {}).allowed is True
 
     # read_file / list_files path & secret guards
