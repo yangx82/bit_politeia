@@ -348,6 +348,7 @@ class GitHubRadarService:
                 await agent_service.notify_resident(
                     content=f"📡 **[每周 GitHub 智能体架构雷达]**\n\n{diag['gap_brief_md']}",
                     broadcast=True,
+                    msg_type="notification",
                 )
             except Exception as ne:
                 logger.debug(f"[GitHubRadar] Failed to notify resident: {ne}")

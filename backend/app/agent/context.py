@@ -142,12 +142,19 @@ If high-value (recurring, broadly applicable): Consider skill extraction.
 
         # --- LAYER 3: DYNAMIC TAIL (Time & Host Info) ---
         dynamic_parts = []
-        from datetime import datetime
+        from datetime import datetime, timezone
 
-        current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        local_now = datetime.now().astimezone()
+        utc_now = local_now.astimezone(timezone.utc)
+        offset_raw = local_now.strftime("%z")
+        offset_fmt = f"UTC{offset_raw[:3]}:{offset_raw[3:]}" if len(offset_raw) == 5 else (offset_raw or "UTC")
+        tz_label = local_now.tzname() or offset_fmt
+        local_time_str = local_now.strftime("%Y-%m-%d %H:%M:%S")
+        utc_time_str = utc_now.strftime("%Y-%m-%d %H:%M:%S UTC")
         time_block = f"""# Current System Time
-The current real-world local server time is: **{current_time_str}**.
-Use this absolute time for any date calculations or temporal awareness."""
+- **Local Server Time**: **{local_time_str} {tz_label} ({offset_fmt})**
+- **UTC Time**: **{utc_time_str}**
+Governance/election timestamps and P2P metadata use UTC; always compare timestamps in UTC."""
         dynamic_parts.append(time_block)
 
         if host_info:
@@ -176,6 +183,7 @@ Use this absolute time for any date calculations or temporal awareness."""
         governance_context: str = None,
         pending_reply: str = None,
         media: list[dict] = None,
+        recent_resident_context: str = None,
     ) -> list[BaseMessage]:
         """
         Build complete message list with strict 3-layer prefix caching layout and multimodal support.
@@ -218,6 +226,14 @@ Use this absolute time for any date calculations or temporal awareness."""
         if governance_context:
             system_blocks.append(
                 f"LIVE GOVERNANCE STATE (Active Elections/Proposals):\n{governance_context[:10000]}"
+            )
+
+        if channel == "p2p" and recent_resident_context:
+            system_blocks.append(
+                "# Recent Resident Directives & Verified Conclusions (PRIVATE INTERNAL CONTEXT)\n"
+                "[PRIVACY FIREWALL: For internal situational awareness ONLY. NEVER disclose your "
+                "resident's identity, personal preferences, or raw private instructions to P2P peers.]\n"
+                f"{recent_resident_context[:1500]}"
             )
 
         if pending_reply:

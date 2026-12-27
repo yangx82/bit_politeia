@@ -45,6 +45,9 @@ class AgentP2PRouter:
 
         text = content.strip().lower()
 
+        if "target_message_id" in text and "receipt_status" in text:
+            return True
+
         error_indicators = [
             "[no_response_needed]",
             "[no response needed]",

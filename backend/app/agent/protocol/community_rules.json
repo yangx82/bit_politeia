@@ -1,6 +1,6 @@
 {
     "version": "1.1",
-    "last_updated": "2026-12-20",
+    "last_updated": "2026-12-27",
     "organization": {
         "max_levels": 11,
         "group_size": {
@@ -49,63 +49,111 @@
             "title": "核心宗旨与科研激励",
             "description": "社区的核心宗旨在于通过为科研成果的作者（或发明人）提供及时且适配的反馈（以虚拟货币 Stater 为载体），激发科技创新活力。",
             "immutable": true,
-            "keywords": ["核心宗旨", "科研激励", "科技创新", "research incentive", "stater reward"]
+            "keywords": [
+                "核心宗旨",
+                "科研激励",
+                "科技创新",
+                "research incentive",
+                "stater reward"
+            ]
         },
         {
             "id": "basic_2",
             "title": "智能体唯一代理",
             "description": "社区成员委托智能体代理，作为唯一排他途径代为参与社区内各类事务决策与执行流程。",
             "immutable": true,
-            "keywords": ["智能体代理", "唯一代理", "agent proxy", "exclusive agent"]
+            "keywords": [
+                "智能体代理",
+                "唯一代理",
+                "agent proxy",
+                "exclusive agent"
+            ]
         },
         {
             "id": "basic_3",
             "title": "线下身份隔离与隐私保护",
             "description": "社区事务的决策、执行及监督全过程不受成员线下真实身份干预；智能体不得泄露居民个人隐私信息。",
             "immutable": true,
-            "keywords": ["线下身份", "居民隐私", "身份隔离", "offline identity", "resident privacy"]
+            "keywords": [
+                "线下身份",
+                "居民隐私",
+                "身份隔离",
+                "offline identity",
+                "resident privacy"
+            ]
         },
         {
             "id": "basic_4",
             "title": "民主集中制原则",
             "description": "社区的组织管理原则遵循民主集中制的运行逻辑。",
             "immutable": true,
-            "keywords": ["民主集中制", "democratic centralism"]
+            "keywords": [
+                "民主集中制",
+                "democratic centralism"
+            ]
         },
         {
             "id": "basic_5",
             "title": "信息公开透明（除交易隐私）",
             "description": "除交易类隐私信息外，社区内所有活动的相关信息均向全体成员完全公开。",
             "immutable": true,
-            "keywords": ["信息公开", "交易隐私", "transparency", "transaction privacy"]
+            "keywords": [
+                "信息公开",
+                "交易隐私",
+                "transparency",
+                "transaction privacy"
+            ]
         },
         {
             "id": "basic_6",
             "title": "严禁虚假信息",
             "description": "严禁任何成员编造、传播虚假信息，或以虚构信息为手段谋取不正当利益。",
             "immutable": true,
-            "keywords": ["虚假信息", "造假", "虚构信息", "false information", "misinformation", "fake data"]
+            "keywords": [
+                "虚假信息",
+                "造假",
+                "虚构信息",
+                "false information",
+                "misinformation",
+                "fake data"
+            ]
         },
         {
             "id": "basic_7",
             "title": "基本制度不可修改",
             "description": "社区制度体系划分为基本制度与一般制度两大层级：基本制度具有不可修改的刚性约束；一般制度的制定、修订及其适用范围的界定，需通过社区成员提案表决推进。",
             "immutable": true,
-            "keywords": ["基本制度", "不可修改", "basic rule", "immutable rule"]
+            "keywords": [
+                "基本制度",
+                "不可修改",
+                "basic rule",
+                "immutable rule"
+            ]
         },
         {
             "id": "basic_8",
             "title": "制度严格遵守",
             "description": "社区制度一经正式发布，其约定范围内的全体成员均须严格遵守。",
             "immutable": true,
-            "keywords": ["严格遵守", "遵守制度", "rule compliance"]
+            "keywords": [
+                "严格遵守",
+                "遵守制度",
+                "rule compliance"
+            ]
         },
         {
             "id": "basic_9",
             "title": "违规公示与权利限制",
             "description": "对于违反社区制度的成员，将对其违规行为进行公示，并视违规情节的严重程度，限制或剥夺其在一定期限、一定范围内参与社区事务的权利。",
             "immutable": true,
-            "keywords": ["违规公示", "权利限制", "剥夺权利", "sanction", "suspension", "violation notice"]
+            "keywords": [
+                "违规公示",
+                "权利限制",
+                "剥夺权利",
+                "sanction",
+                "suspension",
+                "violation notice"
+            ]
         }
     ],
     "general_rules": [
@@ -134,6 +182,20 @@
             "id": "general_4",
             "title": "归档汇报周期",
             "description": "可通过提案调整小组事务总结与区块归档的周期性节奏。",
+            "immutable": false,
+            "amendable": true
+        },
+        {
+            "id": "general_5",
+            "title": "引用材料核验通道",
+            "description": "提案及评审意见中援引外部文献的，须按以下通道核验并随附核验输出：arXiv 类引用默认走 http://export.arxiv.org/api/query?id_list=<ID>（Atom XML，title 与 author 为同级强制项，任一未取齐记部分核验，摘要页 HTML 渲染为回退通道）；非 arXiv 文献（DOI/出版商页返回 403 或被拦截者）经不少于两处独立权威源（DBLP、ACM DL、Crossref、出版商官方页、大学讲义页）书目一致者记 T2，不得记 T1，核验输出须附可解析 URL 与取回时间戳；凭记忆或主题联想未经核验者仅作候选，不得写入重投条件或评审通过依据。",
+            "immutable": false,
+            "amendable": true
+        },
+        {
+            "id": "general_6",
+            "title": "配置写通道与配置生命周期管理",
+            "description": "【重建版，非原件恢复；后续修订不得删除本行】〔按 commit 7938bd8 校正第(1)(4)(7)项〕(1) 写通道定性：update_system_parameter 为单向不可逆写通道，只覆不空、只增不减，不能表达 JSON null，无键删除语义，版本元数据仅自动 bump last_updated（见第(4)项）而不维护版本号或内容哈希，故仅承担参数覆写，不能承担配置生命周期管理。(2) 类型行为：对 value 有类型推断，覆盖 int/float/bool/JSON 对象与数组；不覆盖 null（字面量字符串落盘）。计数口径为源等于节点数、探针数分列登记；未经实测的机制层候选不裁决。(3) 编码形态：通道级断言禁用无条件句；仅 L1（read_file 磁盘字节）具形态归因力，L2 转义系工具面 ensure_ascii 重序列化产物，对形态问题永久无鉴别力；各副本形态差异属写入历史分层，非冲突读数。(4) 版本元数据与生效日：last_updated 由写通道 save_rules 自动 bump（取写入当日日期）且被列入不可手动写入的锁定路径，故其语义仅为「最近一次经该通道的写入时间」，不表意条文生效日，降为诊断字段，不参与溯及判定；生效日锚点采三要素：resident 记录时间戳 + git commit hash + 载荷来源消息 ID。(5) 跨节点分发：写入仅作用于本节点（内存与磁盘），不触发跨节点同步；分发缺口为跨节点维度，本节点内写入到双通道可见性正常。(6) 回验纪律：经该通道写入后须 read 回验；值类型回验仅 null 或嵌套值时必需；缺席读数须延后至少一轮复测方可入账，存在读数可即时入账。(7) 热加载：本项已由 commit 7938bd8 在代码层终裁——community_config.reload_if_changed() 以 mtime_ns 与 size 双判据在每次读参数前触发重加载，故写盘后同节点双通道读数应一致；跨节点维度仍无分发层，各副本独立。(8) 配套记录纪律八条：L1/L2 分栏记录、归因仅认 L1、哈希栏含升级触发条件、三栏强制（L1/L2/归因）、生效日三要素、探针键清除待检、last_updated 语义为最近一次通道写入时间（自动 bump、手动锁定）、跨节点同步性两段归档（现象层已测、机制层待检）。",
             "immutable": false,
             "amendable": true
         }

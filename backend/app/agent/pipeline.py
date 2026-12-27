@@ -139,8 +139,21 @@ class SenseStage(PipelineStage):
             effective_history.pop()
 
         # a) Prepare raw session history for the ContextManager
+        _non_chat_types = frozenset({"notification", "receipt", "moderation"})
+
+        def _is_noise_message(m: Any) -> bool:
+            m_type = str(getattr(m, "msg_type", "chat") or "chat").lower()
+            if m_type in _non_chat_types:
+                return True
+            c_str = str(getattr(m, "content", "") or "")
+            if "target_message_id" in c_str and "receipt_status" in c_str:
+                return True
+            return False
+
         session_history = [
-            msg for msg in effective_history if msg.session_id == context.input_message.session_id
+            msg
+            for msg in effective_history
+            if msg.session_id == context.input_message.session_id and not _is_noise_message(msg)
         ]
 
         raw_lc_history = []
@@ -204,6 +217,7 @@ class SenseStage(PipelineStage):
                 msg
                 for msg in effective_history
                 if msg.session_id != context.input_message.session_id
+                and not _is_noise_message(msg)
                 and (msg.msg_type in interesting_types or msg.sender == "system")
             ][-3:]  # Only take 3 high-priority updates
         else:
@@ -212,18 +226,49 @@ class SenseStage(PipelineStage):
                 msg
                 for msg in effective_history
                 if msg.session_id != context.input_message.session_id
+                and not _is_noise_message(msg)
             ][-5:]
+
+        from datetime import timezone as _tz
+        from ..services.resident_memory_service import _parse_ts_utc
 
         recent_global_events = ""
         if global_events_raw:
             events_formatted = []
             for msg in global_events_raw:
                 sender_label = "Me" if msg.sender == "agent" else msg.sender
-                timestamp_str = msg.timestamp.strftime("%H:%M")  # Shorter timestamp
+                ts_utc = _parse_ts_utc(msg.timestamp)
+                ts_local = ts_utc.astimezone()
+                timestamp_str = f"{ts_local.strftime('%H:%M')} CST / {ts_utc.strftime('%H:%M')} UTC"
                 events_formatted.append(
                     f"[{timestamp_str}] {sender_label} ({msg.msg_type}): {msg.content}"
                 )
             recent_global_events = "\n".join(events_formatted)
+
+        # Cross-session Resident Directives (H3): give P2P turns lightweight awareness
+        # of the latest real resident instructions/conclusions without exposing PII.
+        recent_resident_context = ""
+        if context.input_message.channel == "p2p":
+            res_msgs = [
+                msg
+                for msg in effective_history
+                if msg.session_id == "resident"
+                and str(getattr(msg, "msg_type", "chat") or "chat").lower() == "chat"
+                and not _is_noise_message(msg)
+            ][-5:]
+            res_lines = []
+            total_len = 0
+            for rm in res_msgs:
+                ts_utc = _parse_ts_utc(rm.timestamp)
+                ts_local = ts_utc.astimezone()
+                who = "Resident" if rm.sender in ("resident", "user") else "Agent"
+                snippet = " ".join(str(rm.content or "").split())[:280]
+                line = f"[{ts_local.strftime('%Y-%m-%d %H:%M')} CST / {ts_utc.strftime('%H:%M')} UTC] {who}: {snippet}"
+                if total_len + len(line) + 1 > 1500:
+                    break
+                res_lines.append(line)
+                total_len += len(line) + 1
+            recent_resident_context = "\n".join(res_lines)
 
         # 5. Build Final Prompt
         source_label = (
@@ -263,6 +308,7 @@ class SenseStage(PipelineStage):
             governance_context=gov_summary,
             pending_reply=context.session.metadata.get("pending_reply"),
             media=getattr(context.input_message, "media", None),
+            recent_resident_context=recent_resident_context,
         )
 
 

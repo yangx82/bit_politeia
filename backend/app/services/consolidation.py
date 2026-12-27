@@ -15,7 +15,11 @@ UTC = timezone.utc
 from typing import Any
 
 from ..services.knowledge_base import knowledge_base
-from ..services.memory_store import memory_store
+from ..services.memory_store import (
+    _normalize_topic_key,
+    _parse_memory_sections,
+    memory_store,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +65,14 @@ class ConsolidationService:
             f"--- INTERACTION LOGS ---\n{log_text}\n\n--- MANUAL NOTES ---\n{notes_text}"
         )
 
+        # Always archive stale daily notes and compact MEMORY.md even during quiet periods
+        compaction = await self.compact_memory_and_archive_notes()
+
         if len(combined_content.strip()) < 100 and not force:
             logger.info("[SleepConsolidation] Insufficient new content to consolidate.")
             mem._semantic_profile["last_consolidation_time"] = now.isoformat()
             mem.save_semantic_profile()
-            return {"status": "skipped", "reason": "insufficient_content"}
+            return {"status": "skipped", "reason": "insufficient_content", "compaction": compaction}
 
         # 3. LLM-Based Cognitive Semantization & Concept Distillation
         if not getattr(self.agent, "llm", None):
@@ -120,16 +127,6 @@ class ConsolidationService:
             # 4. Apply Facts & Conflict Invalidation
             for f in result.get("public_facts", []):
                 mem.update_semantic_fact(f)
-                try:
-                    from .next_gen_memory import next_gen_memory
-                    next_gen_memory.add_temporal_fact(
-                        subject=mem._semantic_profile.get("persona", "Resident"),
-                        relation="KNOWS_FACT",
-                        target=f,
-                        valid_from=now.isoformat(),
-                    )
-                except Exception:
-                    pass
 
             # Conflict resolution in knowledge graph
             superseded = result.get("superseded_facts", [])
@@ -137,16 +134,6 @@ class ConsolidationService:
                 old_f = item.get("old_fact")
                 new_f = item.get("new_fact")
                 logger.info(f"[SleepConsolidation] Invalided old fact: '{old_f}' -> Superseded by: '{new_f}'")
-                try:
-                    from .next_gen_memory import next_gen_memory
-                    next_gen_memory.add_temporal_fact(
-                        subject=old_f,
-                        relation="SUPERSEDED_BY",
-                        target=new_f,
-                        valid_from=now.isoformat(),
-                    )
-                except Exception:
-                    pass
 
             # 5. Distill High-Order Concepts
             concepts = result.get("distilled_concepts", [])
@@ -203,11 +190,100 @@ class ConsolidationService:
                 f"[SleepConsolidation] Consolidation v2.0 complete: {len(result.get('public_facts', []))} facts, "
                 f"{len(superseded)} conflicts resolved, {len(concepts)} concepts distilled."
             )
+            result["compaction"] = compaction
             return result
 
         except Exception as e:
             logger.error(f"[SleepConsolidation] Error during consolidation: {e}")
             return {"status": "error", "error": str(e)}
+
+    async def compact_memory_and_archive_notes(
+        self,
+        before_days: int = 3,
+        max_sections: int = 25,
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        """Archive stale daily notes (>before_days) and compact/dedup MEMORY.md."""
+        archived_notes = 0
+        old_notes = memory_store.get_old_daily_notes(before_days=before_days)
+        for date_str, content, file_path in old_notes:
+            try:
+                snippet = f"### {date_str}\n{content.strip()[:600]}"
+                memory_store.append_summary(snippet)
+                try:
+                    knowledge_base.ingest_insights([f"[DailyNote {date_str}] {content[:2000]}"])
+                except Exception as kb_err:
+                    logger.debug(f"[SleepConsolidation] KB ingest skipped for {date_str}: {kb_err}")
+                memory_store.archive_daily_note(file_path)
+                archived_notes += 1
+            except Exception as note_err:
+                logger.warning(f"[SleepConsolidation] Failed archiving daily note {date_str}: {note_err}")
+
+        recent_notes = memory_store.get_recent_memories(days=before_days).strip()
+        raw_long_term = memory_store.read_long_term()
+        _, sections = _parse_memory_sections(raw_long_term)
+        non_pinned_count = sum(1 for s in sections if not s.get("pinned"))
+        llm_upserts = 0
+
+        if (recent_notes or non_pinned_count > 15 or len(raw_long_term) > max_chars) and getattr(
+            self.agent, "llm", None
+        ):
+            compact_prompt = (
+                "Extract up to 5 durable, topic-keyed long-term rules or verified conclusions "
+                "from these recent daily notes and existing non-pinned memory headings.\n"
+                "Return STRICT JSON ONLY:\n"
+                '{{"topics": [{{"topic_key": "snake_case_key", "title": "Short title", "summary": "Concise durable rule"}}]}}'
+                "\n\n=== RECENT DAILY NOTES ===\n{notes}\n\n=== EXISTING MEMORY ===\n{mem}"
+            )
+            try:
+                from langchain_core.messages import HumanMessage, SystemMessage
+
+                messages = [
+                    SystemMessage(content="Output valid JSON only. No markdown commentary."),
+                    HumanMessage(
+                        content=compact_prompt.format(
+                            notes=recent_notes[:4000],
+                            mem=raw_long_term[:6000],
+                        )
+                    ),
+                ]
+                response = await self.agent.llm.ainvoke(messages)
+                raw_resp = (getattr(response, "content", "") or "").strip()
+                if "```json" in raw_resp:
+                    raw_resp = raw_resp.split("```json", 1)[1].split("```", 1)[0].strip()
+                elif "```" in raw_resp:
+                    raw_resp = raw_resp.split("```", 1)[1].split("```", 1)[0].strip()
+                parsed = json.loads(raw_resp)
+                topics = parsed.get("topics", []) if isinstance(parsed, dict) else []
+                for item in topics[:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    key = _normalize_topic_key(str(item.get("topic_key") or item.get("title") or ""))
+                    title = str(item.get("title") or key).strip()
+                    summary = str(item.get("summary") or "").strip()
+                    if not key or not summary:
+                        continue
+                    res = memory_store.upsert_long_term(
+                        f"## [{key}] {title}\n\n{summary}",
+                        topic_key=key,
+                        max_sections=max_sections,
+                        max_chars=max_chars,
+                    )
+                    if res["status"] in ("added", "updated"):
+                        llm_upserts += 1
+            except Exception as llm_err:
+                logger.warning(f"[SleepConsolidation] LLM topic compaction failed, falling back: {llm_err}")
+
+        compact_res = memory_store.compact_long_term_rules(
+            max_sections=max_sections, max_chars=max_chars
+        )
+        return {
+            "archived_notes": archived_notes,
+            "llm_upserts": llm_upserts,
+            "deduped": compact_res["deduped"],
+            "evicted": compact_res["evicted"],
+            "remaining": compact_res["remaining"],
+        }
 
     def _apply_synaptic_decay(self, mem: Any):
         """Applies Ebbinghaus decay to historical memory activation weights."""

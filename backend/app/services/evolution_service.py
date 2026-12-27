@@ -2593,7 +2593,7 @@ class EvolutionService:
                 f"- **后续协同**: 核心归档总账已登记，待核心开发者提炼集成。"
             )
             try:
-                await agent_service.notify_resident(content=notification, broadcast=True)
+                await agent_service.notify_resident(content=notification, broadcast=True, msg_type="notification")
             except Exception as ne:
                 logger.warning(f"[ConsensusArchive] Failed to notify resident: {ne}")
 
@@ -2872,7 +2872,7 @@ class EvolutionService:
                 f"- **目标模块**: `{', '.join(aip.target_files)}`\n"
                 f"- **全网共识**: ✅ 3/3 全票一致通过"
             )
-            await agent_service.notify_resident(content=notification, broadcast=True)
+            await agent_service.notify_resident(content=notification, broadcast=True, msg_type="notification")
 
         return {
             "success": True,

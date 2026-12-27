@@ -1106,10 +1106,23 @@ async def ask_resident(question: str) -> str:
         question: The specific question or report for the Resident.
     """
     try:
+        from datetime import datetime
+        from .capability_policy import ExecutionOrigin, get_current_origin
         from app.services.agent_service import agent_service
 
+        origin = get_current_origin()
+        msg_type = "chat"
+        payload_text = question
+        if origin == ExecutionOrigin.P2P_PEER:
+            msg_type = "p2p_report"
+            if not question.lstrip().startswith("[来自 P2P"):
+                local_hhmm = datetime.now().astimezone().strftime("%H:%M")
+                payload_text = f"[来自 P2P 会话汇报 | {local_hhmm} CST]\n{question}"
+
         # Use proactive notification helper (Broadcasts to all bridges)
-        await agent_service.notify_resident(question)
+        sent = await agent_service.notify_resident(payload_text, msg_type=msg_type)
+        if sent is False:
+            return "Duplicate report suppressed (already sent to resident within 120s)."
 
         return f"Question sent to resident: {question}"
     except Exception as e:
@@ -1222,24 +1235,48 @@ async def restart_node(reason: str) -> str:
         return f"Failed to trigger restart: {e!s}"
 
 
+def _format_memory_upsert_result(res: dict) -> str:
+    """Format the structured status dict returned by MemoryStore.upsert_long_term."""
+    status = res.get("status")
+    if status == "empty":
+        return "Skipped: empty content."
+    if status == "skipped_duplicate":
+        return "Skipped: equivalent entry already exists in MEMORY.md."
+    evicted = int(res.get("evicted") or 0)
+    evicted_note = (
+        f" (evicted {evicted} oldest non-pinned section(s) to stay within cap)"
+        if evicted > 0
+        else ""
+    )
+    topic = res.get("topic_key")
+    if status == "updated":
+        return f"Updated existing MEMORY.md topic '{topic}'.{evicted_note}"
+    return f"Successfully added to MEMORY.md (topic '{topic}').{evicted_note}"
+
+
 @tool
-async def update_core_memory(content: str) -> str:
+async def update_core_memory(content: str, topic_key: str | None = None) -> str:
     """
     Update or append to the agent's core long-term memory (MEMORY.md).
     Use this to save critical rules, user preferences, or "thought stamps" that you must never forget.
     This memory is loaded into your system prompt on every interaction.
+    Pass `topic_key` to update an existing topic section in place instead of appending a duplicate.
     """
+    origin = get_current_origin()
+    if origin == ExecutionOrigin.P2P_PEER:
+        return format_blocked_message(
+            PolicyDecision(
+                allowed=False,
+                origin=origin,
+                tool_name="update_core_memory",
+                reason="blocked_high_risk_tool:update_core_memory",
+            )
+        )
     try:
         from app.services.memory_store import memory_store
 
-        # Read existing
-        existing = memory_store.read_long_term()
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-
-        new_content = existing + content if existing else content
-        memory_store.write_long_term(new_content)
-        return "Successfully appended to core long-term memory."
+        res = memory_store.upsert_long_term(content, topic_key=topic_key)
+        return _format_memory_upsert_result(res)
     except Exception as e:
         return f"Error updating core memory: {e!s}"
 
@@ -1253,42 +1290,65 @@ async def append_daily_note(content: str) -> str:
     try:
         from app.services.memory_store import memory_store
 
-        memory_store.append_today(content)
+        added = memory_store.append_today(content)
+        if not added:
+            return "Skipped: equivalent note already exists in today's daily note."
         return "Successfully appended to today's daily note."
     except Exception as e:
         return f"Error appending to daily note: {e!s}"
 
 
 @tool
-async def manage_memory(target: str, action: str, content: str = "") -> str:
+async def manage_memory(
+    target: str, action: str, content: str = "", topic_key: str | None = None
+) -> str:
     """
     Actively read or update persistent Agent Memory (MEMORY.md) or Resident User Profile (USER.md).
 
     Use this tool whenever:
-    - You learn a critical permanent rule, operating instruction, or lesson -> target='agent', action='append'/'update'
+    - You learn a critical permanent rule, operating instruction, or lesson -> target='agent', action='append'/'upsert'/'update'
     - You learn a resident preference, directive, or persona habit (e.g., '用户希望用MATLAB') -> target='user', action='append'/'update'
     - You want to inspect current memory or user directives -> target='agent'/'user', action='read'
 
     Args:
         target: 'agent' for MEMORY.md (agent rules) or 'user' for USER.md (resident profile & directives).
-        action: 'read' (view memory), 'append' (append new lines), or 'update' (overwrite content).
+        action: 'read' (view memory), 'append'/'upsert' (add or update a topic in place on MEMORY.md; append on USER.md), or 'update' (overwrite content).
         content: The text content to write or append (ignored if action='read').
+        topic_key: Optional stable topic identifier for updating an existing MEMORY.md section in place (used with action='append'/'upsert' on target='agent').
     """
+    tgt = (target or "").lower().strip()
+    act = (action or "").lower().strip()
+
+    origin = get_current_origin()
+    if origin == ExecutionOrigin.P2P_PEER and act != "read":
+        return format_blocked_message(
+            PolicyDecision(
+                allowed=False,
+                origin=origin,
+                tool_name="manage_memory",
+                reason="blocked_p2p_memory_write",
+            )
+        )
+    if origin == ExecutionOrigin.SYSTEM_INTERNAL and tgt == "user" and act != "read":
+        return format_blocked_message(
+            PolicyDecision(
+                allowed=False,
+                origin=origin,
+                tool_name="manage_memory",
+                reason="system_internal_user_profile_forbidden",
+            )
+        )
+
     from ..services.memory_store import memory_store
 
     try:
-        tgt = target.lower().strip()
-        act = action.lower().strip()
-
         if tgt == "agent":
             if act == "read":
                 res = memory_store.read_long_term()
                 return f"=== MEMORY.md (Agent Memory) ===\n{res or '(Empty)'}"
-            elif act == "append":
-                existing = memory_store.read_long_term()
-                new_text = (existing.strip() + "\n\n" + content.strip()) if existing else content.strip()
-                memory_store.write_long_term(new_text)
-                return "Successfully appended to MEMORY.md"
+            elif act in ("append", "upsert"):
+                res = memory_store.upsert_long_term(content, topic_key=topic_key)
+                return _format_memory_upsert_result(res)
             elif act == "update":
                 memory_store.write_long_term(content)
                 return "Successfully updated MEMORY.md"
@@ -1303,7 +1363,7 @@ async def manage_memory(target: str, action: str, content: str = "") -> str:
                 memory_store.write_user_profile(content)
                 return "Successfully updated USER.md"
 
-        return "Invalid parameters. target must be 'agent' or 'user', action must be 'read', 'append', or 'update'."
+        return "Invalid parameters. target must be 'agent' or 'user', action must be 'read', 'append', 'upsert', or 'update'."
     except Exception as e:
         logger.error(f"Error in manage_memory tool: {e}")
         return f"Error executing manage_memory: {e!s}"

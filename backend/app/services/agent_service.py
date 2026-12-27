@@ -210,17 +210,49 @@ class AgentService:
         """Start the scheduler and add background jobs."""
         return self.agent_scheduler.start_scheduler()
 
+    @staticmethod
+    def _extract_receipt_payload(raw_type: str, content: Any) -> dict[str, str] | None:
+        """Detect P2P lifecycle receipt packets (dict or legacy stringified dict)."""
+        import ast
+
+        norm_type = (raw_type or "").strip().lower()
+        payload: dict[str, Any] | None = content if isinstance(content, dict) else None
+        if payload is None and isinstance(content, str) and "target_message_id" in content and "receipt_status" in content:
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except Exception:
+                try:
+                    parsed = ast.literal_eval(content.strip())
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except Exception:
+                    return {"target_message_id": "", "receipt_status": "receipt"}
+        if norm_type == "receipt" or (
+            isinstance(payload, dict) and "target_message_id" in payload and "receipt_status" in payload
+        ):
+            return {
+                "target_message_id": str((payload or {}).get("target_message_id") or ""),
+                "receipt_status": str((payload or {}).get("receipt_status") or "receipt"),
+            }
+        return None
+
     async def check_and_resume_interrupted_tasks(self):
         """
-        Check for interrupted tasks caused by self-code modification or backend reloads.
-        Restores working memory (thoughts, previous tool calls) and resumes execution.
+        Check for interrupted tasks after backend reloads/restarts.
+        Restores working memory only when ENABLE_AUTO_RESUME is enabled and checkpoint is within TTL.
         """
         try:
+            if os.environ.get("ENABLE_AUTO_RESUME", "true").strip().lower() in ("false", "0", "no"):
+                logger.info("[Auto-Resume] Disabled via ENABLE_AUTO_RESUME.")
+                return
+
             from app.agent.checkpoint_manager import checkpoint_manager
 
             checkpoint = checkpoint_manager.load_checkpoint()
             if not checkpoint:
-                logger.info("[Auto-Resume] No interrupted task checkpoint found.")
+                logger.info("[Auto-Resume] No active in-flight checkpoint within TTL.")
                 return
 
             session_id = checkpoint.get("session_id", "resident")
@@ -240,12 +272,11 @@ class AgentService:
             executed_tools = ", ".join([r.get("tool", "tool") for r in tool_results]) or "无"
 
             resume_prompt = (
-                f"[SYSTEM AUTO-RESUME NOTICE]: 检测到系统因代码修改/热重载进行了重新启动。"
-                f"已成功自动恢复工作记忆与执行断点！\n"
+                f"[SYSTEM AUTO-RESUME NOTICE]: 检测到服务重启，已恢复中断前的未完成任务上下文。\n"
                 f"你中断前正在推进的需求: \"{orig_input}\"\n"
                 f"中断前的最新思考记录:\n{thoughts_str}\n"
                 f"中断前已执行完毕的工具: {executed_tools}\n"
-                f"请先检查修改后的代码文件状态，验证代码语法/文件逻辑，然后接着从中断的地方继续完成后续的任务。"
+                f"请先核实当前状态后再决定是否继续完成剩余步骤。"
             )
 
             # Clear checkpoint to prevent repeated resumption
@@ -1807,16 +1838,36 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         session_id: str = None,
         broadcast: bool = True,
         media: list = None,
-    ):
+        msg_type: str = "chat",
+    ) -> bool:
         """
         Notify the resident.
         If broadcast=True, sends to all known bridges (Feishu, etc.).
         If broadcast=False, only sends to local Gateway (Web UI).
+        Returns False when a duplicate p2p_report is suppressed within 120s.
         """
+        import hashlib
+
         if session_id is None or session_id == "resident":
             session_id = identity_manager.resolve_unified_id("resident", "resident")
 
-        logger.info(f"Notifying resident (broadcast={broadcast}): {content[:50]}...")
+        if msg_type == "p2p_report":
+            now_ts = time.time()
+            recent_reports = getattr(self, "_recent_p2p_reports", None)
+            if recent_reports is None:
+                recent_reports = {}
+                self._recent_p2p_reports = recent_reports
+            expired = [k for k, ts in recent_reports.items() if now_ts - ts >= 120.0]
+            for k in expired:
+                recent_reports.pop(k, None)
+            norm_body = " ".join((content or "").split())
+            fp = hashlib.sha256(norm_body.encode("utf-8")).hexdigest()
+            if fp in recent_reports:
+                logger.info("[notify_resident] Suppressed duplicate p2p_report within 120s window.")
+                return False
+            recent_reports[fp] = now_ts
+
+        logger.info(f"Notifying resident (broadcast={broadcast}, msg_type={msg_type}): {content[:50]}...")
 
         # 1. Log to history (Web UI)
         msg_id = str(uuid.uuid4())
@@ -1826,6 +1877,7 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
                 content=content,
                 sender="agent",
                 timestamp=datetime.now(UTC),
+                msg_type=msg_type,
                 session_id=session_id,
                 status="resident_only",  # Prevents P2P retry scheduler from picking this up
             )
@@ -1834,7 +1886,7 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
             self._save_history()
 
         self.resident_memory.log_interaction(
-            "agent", content, msg_type="chat", session_id=session_id
+            "agent", content, msg_type=msg_type, session_id=session_id
         )
 
         # 2. Broadcast or Targeted Send
@@ -1889,6 +1941,7 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
                 logger.debug(f"Proactive notification sent via {channel}")
             except Exception as e:
                 logger.error(f"Failed to send proactive notification via {channel}: {e}")
+        return True
 
     # 1. User Contact
     async def process_user_instruction(self, content: str, broadcast: bool = False) -> Message:
@@ -1990,6 +2043,18 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
             raw_type = str(msg.get("message_type", msg.get("type", ""))).lower()
             content = msg.get("content")
+
+            receipt = self._extract_receipt_payload(raw_type, content)
+            if receipt is not None:
+                target_id = receipt.get("target_message_id")
+                r_status = receipt.get("receipt_status") or "receipt"
+                if target_id:
+                    try:
+                        self.resident_memory.update_message_status(target_id, r_status)
+                    except Exception as re_err:
+                        logger.debug(f"Failed to apply receipt status for {target_id}: {re_err}")
+                logger.debug(f"Skipping P2P receipt packet (target={target_id}, status={r_status}).")
+                continue
 
             package_type = "chat"
             if raw_type == "file" or (isinstance(content, dict) and "data" in content):
@@ -2176,6 +2241,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
     async def _enqueue_p2p_backlog(self, session_id: str, msg: InboundMessage):
         """Enqueues an inbound P2P/group message into the periodic staging buffer."""
+        raw_type = str((msg.metadata or {}).get("package_type") or (msg.metadata or {}).get("message_type") or "")
+        receipt = self._extract_receipt_payload(raw_type, msg.content)
+        if receipt is not None:
+            if receipt.get("target_message_id"):
+                try:
+                    self.resident_memory.update_message_status(receipt["target_message_id"], receipt["receipt_status"])
+                except Exception:
+                    pass
+            return
         text_content = msg.content
         if isinstance(text_content, dict) and "text" in text_content:
             text_content = text_content["text"]
@@ -2331,6 +2405,15 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         Enqueues an inbound P2P/group message into the hybrid debounce buffer.
         Resets the quiet-window timer (default 30s) or forces processing if max wait (default 300s) is reached.
         """
+        raw_type = str((msg.metadata or {}).get("package_type") or (msg.metadata or {}).get("message_type") or "")
+        receipt = self._extract_receipt_payload(raw_type, msg.content)
+        if receipt is not None:
+            if receipt.get("target_message_id"):
+                try:
+                    self.resident_memory.update_message_status(receipt["target_message_id"], receipt["receipt_status"])
+                except Exception:
+                    pass
+            return
         text_content = msg.content
         if isinstance(text_content, dict) and "text" in text_content:
             text_content = text_content["text"]
@@ -3493,7 +3576,8 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
                     
                     # Push a direct notice to UI
                     await self.notify_resident(
-                        f"📚 [文献追踪] 发现高质量新文献：\n《{paper['title']}》\n\n💡 理由：{decision.get('summary')}"
+                        f"📚 [文献追踪] 发现高质量新文献：\n《{paper['title']}》\n\n💡 理由：{decision.get('summary')}",
+                        msg_type="notification",
                     )
                     
                 # B. P2P Community Share (Autonomous Decision)
@@ -3660,7 +3744,7 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
         )
         
         # Notify resident
-        await self.notify_resident(report)
+        await self.notify_resident(report, msg_type="notification")
         logger.info("Literature Watcher: Status report sent to resident (no new papers found)")
 
     async def run_literature_watcher(self):
@@ -3759,7 +3843,8 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
                     
                     # Push a direct notice to UI
                     await self.notify_resident(
-                        f"📚 [文献追踪] 发现高质量新文献：\n《{paper['title']}》\n\n💡 理由：{decision.get('summary')}"
+                        f"📚 [文献追踪] 发现高质量新文献：\n《{paper['title']}》\n\n💡 理由：{decision.get('summary')}",
+                        msg_type="notification",
                     )
                     
                 # B. P2P Community Share (Autonomous Decision)
@@ -3919,7 +4004,7 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 """
         
         # Notify resident
-        await self.notify_resident(report)
+        await self.notify_resident(report, msg_type="notification")
         logger.info("Literature Watcher: Status report sent to resident (no new papers found)")
 
     # 4. Ad-hoc Task: Periodic Participation Reward
@@ -3948,7 +4033,8 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
         # Push a visual notice to history AND broadcast to bridges
         await self.notify_resident(
-            f"💰 [Economy] Received {reward_amount} STATER Participation Reward."
+            f"💰 [Economy] Received {reward_amount} STATER Participation Reward.",
+            msg_type="notification",
         )
 
     async def get_history(self) -> list[Message]:
@@ -4043,18 +4129,24 @@ Use the self-improvement skill format: [ERR-YYYYMMDD-XXX]
 
         recent_entries = disk_history[-MAX_IN_MEMORY_HISTORY:] if total_on_disk > MAX_IN_MEMORY_HISTORY else disk_history
 
+        from .resident_memory_service import _parse_ts_utc
+
         for entry in recent_entries:
+            raw_type = entry.get("type", "chat")
+            raw_content = entry.get("content", "")
+            if self._extract_receipt_payload(str(raw_type), raw_content) is not None:
+                continue
             self.history.append(
                 Message(
                     id=entry.get("id", str(uuid.uuid4())),
-                    content=entry.get("content", ""),
+                    content=raw_content,
                     sender=entry.get("sender", "unknown"),
-                    timestamp=datetime.fromisoformat(entry.get("timestamp"))
+                    timestamp=_parse_ts_utc(entry.get("timestamp"))
                     if entry.get("timestamp")
                     else datetime.now(UTC),
                     session_id=entry.get("session_id") or entry.get("chat_id"),
                     status=entry.get("status"),
-                    msg_type=entry.get("type", "chat"),
+                    msg_type=raw_type,
                 )
             )
 

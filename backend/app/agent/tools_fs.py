@@ -152,7 +152,12 @@ async def write_file(path: str, content: str) -> str:
             file_path, origin=get_current_origin(), project_root=PROJECT_ROOT
         )
         if not allowed:
-            raise PermissionError(f"Access denied: {reason} ({path})")
+            extra = (
+                " Use 'update_system_parameter' directly for 'general_rules' or allowlisted governance parameters."
+                if reason == "code_write_policy_readonly:community_rules"
+                else ""
+            )
+            raise PermissionError(f"Access denied: {reason} ({path}).{extra}")
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text(content, encoding="utf-8")
         return f"Successfully wrote {len(content)} bytes to {path}"
@@ -177,7 +182,12 @@ async def edit_file(path: str, old_text: str, new_text: str) -> str:
             file_path, origin=get_current_origin(), project_root=PROJECT_ROOT
         )
         if not allowed:
-            raise PermissionError(f"Access denied: {reason} ({path})")
+            extra = (
+                " Use 'update_system_parameter' directly for 'general_rules' or allowlisted governance parameters."
+                if reason == "code_write_policy_readonly:community_rules"
+                else ""
+            )
+            raise PermissionError(f"Access denied: {reason} ({path}).{extra}")
         if not file_path.exists():
             return f"Error: File not found: {path}"
 
@@ -224,7 +234,12 @@ async def copy_files(source: str, destination: str) -> str:
             dst_path, origin=get_current_origin(), project_root=PROJECT_ROOT
         )
         if not allowed:
-            raise PermissionError(f"Access denied: {reason} ({destination})")
+            extra = (
+                " Use 'update_system_parameter' directly for 'general_rules' or allowlisted governance parameters."
+                if reason == "code_write_policy_readonly:community_rules"
+                else ""
+            )
+            raise PermissionError(f"Access denied: {reason} ({destination}).{extra}")
 
         if src_path.is_dir():
             shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
@@ -265,12 +280,22 @@ async def move_files(source: str, destination: str) -> str:
             src_path, origin=origin, project_root=PROJECT_ROOT
         )
         if not src_allowed:
-            raise PermissionError(f"Access denied: {src_reason} ({source})")
+            extra = (
+                " Use 'update_system_parameter' directly for 'general_rules' or allowlisted governance parameters."
+                if src_reason == "code_write_policy_readonly:community_rules"
+                else ""
+            )
+            raise PermissionError(f"Access denied: {src_reason} ({source}).{extra}")
         dst_allowed, dst_reason = check_file_write_allowed(
             dst_path, origin=origin, project_root=PROJECT_ROOT
         )
         if not dst_allowed:
-            raise PermissionError(f"Access denied: {dst_reason} ({destination})")
+            extra = (
+                " Use 'update_system_parameter' directly for 'general_rules' or allowlisted governance parameters."
+                if dst_reason == "code_write_policy_readonly:community_rules"
+                else ""
+            )
+            raise PermissionError(f"Access denied: {dst_reason} ({destination}).{extra}")
 
         # Ensure parent dir exists
         dst_path.parent.mkdir(parents=True, exist_ok=True)

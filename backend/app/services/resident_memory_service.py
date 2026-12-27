@@ -11,9 +11,37 @@ import logging
 import math
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+UTC = timezone.utc
+
+
+def _parse_ts_utc(raw: Any) -> datetime:
+    """Parse datetime or ISO string into UTC-aware datetime.
+
+    Naive timestamps are treated as server local time (matching legacy chat.jsonl
+    entries written with datetime.now()). Unparseable values fall back to min UTC.
+    """
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None:
+            local_tz = datetime.now().astimezone().tzinfo
+            return raw.replace(tzinfo=local_tz).astimezone(UTC)
+        return raw.astimezone(UTC)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                local_tz = datetime.now().astimezone().tzinfo
+                return dt.replace(tzinfo=local_tz).astimezone(UTC)
+            return dt.astimezone(UTC)
+        except Exception:
+            pass
+    return datetime.min.replace(tzinfo=UTC)
+
+
+parse_timestamp_utc = _parse_ts_utc
 
 try:
     from langchain_core.messages import HumanMessage
@@ -75,6 +103,7 @@ class ResidentMemory:
 
         # User Vault (Private Secrets)
         self.vault_file = self.memory_dir / "vault.json"
+        self.reflections_file = self.memory_dir / "reflections.jsonl"
         self._vault: dict[str, Any] = {}
 
         # Working Memory (In-memory buffer)
@@ -373,9 +402,10 @@ class ResidentMemory:
     ):
         topic = msg_type if msg_type in self.topic_files else "chat"
         file_path = self.topic_files[topic]
+        ts_utc = _parse_ts_utc(timestamp) if timestamp else datetime.now(UTC)
         entry = {
             "id": msg_id if msg_id else str(uuid.uuid4()),
-            "timestamp": timestamp.isoformat() if timestamp else datetime.now().isoformat(),
+            "timestamp": ts_utc.isoformat(),
             "sender": sender,
             "content": content,
             "type": msg_type,
@@ -385,31 +415,54 @@ class ResidentMemory:
         try:
             with open(file_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            # Sync to Next-Gen L2 Short-Term Memory (Redis) if active
-            try:
-                from .next_gen_memory import next_gen_memory
-                s_id = session_id or "resident"
-                next_gen_memory.write_short_term(session_id=s_id, role=sender, content=content)
-            except Exception:
-                pass
         except Exception as e:
             logger.error(f"Failed to log to {topic}: {e}")
 
-    def record_reflection(self, session_id: str, trigger_error: str, corrective_action: str, context_snippet: str = ""):
-        """Record an error reflection lesson into L3 MongoDB and Next-Gen Memory."""
+    def record_reflection(self, session_id: str, trigger_error: str, corrective_action: str, context_snippet: str = "") -> bool:
+        """Append an error reflection lesson to local reflections.jsonl."""
         try:
-            from .next_gen_memory import next_gen_memory
-            next_gen_memory.record_reflection(session_id, trigger_error, corrective_action, context_snippet)
+            self.reflections_file.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "session_id": session_id,
+                "trigger_error": trigger_error,
+                "corrective_action": corrective_action,
+                "context_snippet": context_snippet,
+                "created_at": datetime.now(UTC).timestamp(),
+            }
+            with open(self.reflections_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            return True
         except Exception as e:
             logger.warning(f"Failed to record reflection: {e}")
+            return False
 
     def get_reflections(self, trigger_error: str = None, limit: int = 5) -> list[dict]:
-        """Fetch error reflections from L3 MongoDB."""
-        try:
-            from .next_gen_memory import next_gen_memory
-            return next_gen_memory.search_reflections(trigger_error=trigger_error, limit=limit)
-        except Exception:
+        """Fetch recent error reflections from local reflections.jsonl (newest first)."""
+        # shortcut: linear JSONL scan; rotate/cap reflections.jsonl if lesson count exceeds ~10k
+        if limit <= 0 or not self.reflections_file.exists():
             return []
+        results: list[dict] = []
+        needle = trigger_error.lower() if trigger_error else None
+        try:
+            with open(self.reflections_file, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            for line in reversed(lines):
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    doc = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if needle and needle not in str(doc.get("trigger_error", "")).lower():
+                    continue
+                results.append(doc)
+                if len(results) >= limit:
+                    break
+        except Exception as e:
+            logger.warning(f"Failed to read reflections: {e}")
+            return []
+        return results
 
     def update_message_status(self, message_id: str, status: str, topic: str = None):
         """Update the status of a specific message in the JSONL log. Searches all topics if not found."""
@@ -563,7 +616,7 @@ class ResidentMemory:
                             continue
             except:
                 continue
-        all_entries.sort(key=lambda x: x.get("timestamp", ""))
+        all_entries.sort(key=lambda x: _parse_ts_utc(x.get("timestamp")))
         return all_entries
 
     def search_history(
@@ -572,19 +625,24 @@ class ResidentMemory:
         history = self.get_all_history()
         filtered = []
         q_lower = query.lower() if query else None
-        dt_from = datetime.fromisoformat(date_from) if date_from else None
-        dt_to = datetime.fromisoformat(date_to) if date_to else None
+        dt_from = _parse_ts_utc(date_from) if date_from else None
+        dt_to = _parse_ts_utc(date_to) if date_to else None
         for entry in history:
             if q_lower and q_lower not in entry.get("content", "").lower():
                 continue
             if dt_from or dt_to:
                 try:
-                    ts = datetime.fromisoformat(entry.get("timestamp"))
+                    raw_ts = entry.get("timestamp")
+                    if not raw_ts:
+                        continue
+                    ts = _parse_ts_utc(raw_ts)
+                    if ts == datetime.min.replace(tzinfo=UTC):
+                        continue
                     if dt_from and ts < dt_from:
                         continue
                     if dt_to and ts > dt_to:
                         continue
-                except:
+                except Exception:
                     continue
             filtered.append(entry)
         return filtered
@@ -853,6 +911,7 @@ class ResidentReporter:
                 type="message",
                 session_id="resident",
                 broadcast=True,
+                msg_type="notification",
             )
         else:
             # Fallback direct bus publish

@@ -93,13 +93,6 @@ class CodingFleet:
             self._sessions[session_id] = session
         self._save_all_sessions()
 
-        # Sync to NextGen MongoDB L3 store if available
-        try:
-            from ..services.next_gen_memory import next_gen_memory
-            next_gen_memory.store_task_plan(session_id, session.to_dict())
-        except Exception:
-            pass
-
         return session
 
     def get_session(self, session_id: str) -> Optional[AgentSession]:
@@ -130,13 +123,6 @@ class CodingFleet:
                 session.status = status
 
         self._save_all_sessions()
-
-        # Sync to NextGen MongoDB L3 store if available
-        try:
-            from ..services.next_gen_memory import next_gen_memory
-            next_gen_memory.store_task_plan(session_id, session.to_dict())
-        except Exception:
-            pass
 
     async def acquire_file_lock(self, target_path: str) -> asyncio.Lock:
         """Acquire per-file lock to serialize write operations on the same target file."""

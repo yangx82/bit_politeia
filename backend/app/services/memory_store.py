@@ -1,11 +1,162 @@
 """Memory system for persistent agent memory (Long-term & Daily Notes)."""
 
+import difflib
 import logging
+import re
 from datetime import datetime, timedelta, timezone
-UTC = timezone.utc
 from pathlib import Path
+from typing import Any
+
+UTC = timezone.utc
 
 logger = logging.getLogger(__name__)
+
+_SECTION_SPLIT_RE = re.compile(r"^## (?!#)", re.MULTILINE)
+_HEADING_TAG_RE = re.compile(r"^\[([^\[\]]+)\]\s*")
+_WORD_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
+
+
+def _normalize_topic_key(raw: str) -> str:
+    """Normalize a topic key into a lowercase ASCII/CJK slug (max 48 chars)."""
+    if not raw:
+        return ""
+    slug = raw.strip().lower()
+    slug = re.sub(r"[^\w\u4e00-\u9fff]+", "_", slug, flags=re.UNICODE)
+    slug = re.sub(r"_+", "_", slug).strip("_")
+    return slug[:48].rstrip("_")
+
+
+def _extract_heading_tags(heading_line: str) -> tuple[bool, str, str]:
+    """Parse optional leading [pinned] and [topic_key] tags from a ## heading."""
+    rest = heading_line.strip()
+    if rest.startswith("## "):
+        rest = rest[3:].strip()
+    pinned = False
+    explicit_key = ""
+    for _ in range(2):
+        match = _HEADING_TAG_RE.match(rest)
+        if not match:
+            break
+        tag = match.group(1).strip()
+        if tag.lower() == "pinned" and not pinned:
+            pinned = True
+        elif not explicit_key:
+            explicit_key = _normalize_topic_key(tag)
+        else:
+            break
+        rest = rest[match.end():].strip()
+    title = rest or explicit_key or "Untitled"
+    return pinned, explicit_key, title
+
+
+def _strip_separator_lines(text: str) -> str:
+    """Strip leading/trailing standalone markdown horizontal-rule lines."""
+    lines = text.splitlines()
+    while lines and (not lines[0].strip() or lines[0].strip() == "---"):
+        lines.pop(0)
+    while lines and (not lines[-1].strip() or lines[-1].strip() == "---"):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def _format_section_raw(section: dict[str, Any]) -> str:
+    """Format a single section dict into canonical Markdown."""
+    tags = ""
+    if section.get("pinned"):
+        tags += "[pinned]"
+    if section.get("topic_key"):
+        tags += f"[{section['topic_key']}]"
+    heading = f"## {tags} {section['title']}".rstrip() if tags else f"## {section['title']}"
+    body = (section.get("body") or "").strip()
+    return f"{heading}\n\n{body}" if body else heading
+
+
+def _parse_memory_sections(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Split MEMORY.md into (preamble, sections) where each section starts with '## '."""
+    if not raw_text:
+        return "", []
+    text = raw_text.replace("\r\n", "\n")
+    matches = list(_SECTION_SPLIT_RE.finditer(text))
+    if not matches:
+        return _strip_separator_lines(text), []
+
+    preamble = _strip_separator_lines(text[:matches[0].start()])
+    sections: list[dict[str, Any]] = []
+    for idx, match in enumerate(matches):
+        start = match.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        chunk = _strip_separator_lines(text[start:end])
+        lines = chunk.splitlines()
+        heading_line = lines[0] if lines else "## Untitled"
+        body = _strip_separator_lines("\n".join(lines[1:])) if len(lines) > 1 else ""
+        pinned, explicit_key, title = _extract_heading_tags(heading_line)
+        topic_key = explicit_key or _normalize_topic_key(title) or "general"
+        section: dict[str, Any] = {
+            "topic_key": topic_key,
+            "pinned": pinned,
+            "title": title,
+            "body": body,
+            "raw": chunk,
+        }
+        sections.append(section)
+    return preamble, sections
+
+
+def _render_memory_sections(preamble: str, sections: list[dict[str, Any]]) -> str:
+    """Deterministically render preamble and sections back to Markdown."""
+    blocks: list[str] = []
+    clean_preamble = _strip_separator_lines(preamble)
+    if clean_preamble:
+        blocks.append(clean_preamble)
+    for sec in sections:
+        blocks.append(_format_section_raw(sec))
+    return ("\n\n---\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def _norm_text(text: str) -> str:
+    """Collapse whitespace and lowercase text for comparison."""
+    return " ".join((text or "").lower().split())
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _title_tokens(title: str) -> set[str]:
+    norm = _norm_text(title)
+    if not norm:
+        return set()
+    tokens = set(_WORD_TOKEN_RE.findall(norm))
+    compact = re.sub(r"\s+", "", norm)
+    if len(compact) >= 2:
+        tokens.update(compact[i:i + 2] for i in range(len(compact) - 1))
+    else:
+        tokens.add(compact)
+    return tokens
+
+
+def _char_ngrams(text: str, n: int = 3) -> set[str]:
+    if not text:
+        return set()
+    if len(text) < n:
+        return {text}
+    return {text[i:i + n] for i in range(len(text) - n + 1)}
+
+
+def _section_similarity(
+    a_title: str, a_body: str, b_title: str, b_body: str
+) -> tuple[float, float]:
+    """Compute (title_similarity, body_similarity) supporting Chinese + English."""
+    title_sim = _jaccard(_title_tokens(a_title), _title_tokens(b_title))
+    norm_a = _norm_text(a_body)[:1500]
+    norm_b = _norm_text(b_body)[:1500]
+    if not norm_a or not norm_b:
+        return title_sim, 0.0
+    seq_ratio = difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
+    trigram_sim = _jaccard(_char_ngrams(norm_a, 3), _char_ngrams(norm_b, 3))
+    return title_sim, max(seq_ratio, trigram_sim)
 
 
 def ensure_dir(path: Path) -> Path:
@@ -30,7 +181,7 @@ class MemoryStore:
 
     def __init__(self, workspace_root: str = None):
         import threading
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
         # Default to backend/memory if not specified
         if not workspace_root:
@@ -74,21 +225,37 @@ class MemoryStore:
                 return today_file.read_text(encoding="utf-8")
             return ""
 
-    def append_today(self, content: str) -> None:
-        """Append content to today's memory notes."""
+    def append_today(self, content: str, max_entry_chars: int = 1200) -> bool:
+        """Append content to today's memory notes with truncation and dedup.
+
+        Returns True if appended, False if empty or duplicate.
+        """
+        entry = (content or "").strip()
+        if not entry:
+            return False
+        if len(entry) > max_entry_chars:
+            entry = entry[:max_entry_chars].rstrip() + "\n... [truncated]"
+
+        norm_entry = " ".join(entry.split())
+        probe = norm_entry[:200] if len(norm_entry) > 200 else norm_entry
+
         with self._lock:
             today_file = self.get_today_file()
 
             if today_file.exists():
                 existing = today_file.read_text(encoding="utf-8")
-                content = existing + "\n" + content
+                norm_existing = " ".join(existing.split())
+                if norm_entry in norm_existing or (len(probe) >= 60 and probe in norm_existing):
+                    logger.info("MemoryStore: Skipped duplicate daily note append.")
+                    return False
+                new_content = existing.rstrip() + "\n" + entry + "\n"
             else:
-                # Add header for new day
                 header = f"# {today_date()}\n\n"
-                content = header + content
+                new_content = header + entry + "\n"
 
-            today_file.write_text(content, encoding="utf-8")
+            today_file.write_text(new_content, encoding="utf-8")
             self.invalidate_cache()
+            return True
 
     def read_long_term(self) -> str:
         """Read long-term memory (MEMORY.md)."""
@@ -102,6 +269,231 @@ class MemoryStore:
         with self._lock:
             self.memory_file.write_text(content, encoding="utf-8")
             self.invalidate_cache()
+
+    def _evict_sections(
+        self,
+        preamble: str,
+        sections: list[dict[str, Any]],
+        max_sections: int,
+        max_chars: int,
+        protected_idx: int | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Evict oldest non-pinned sections until within caps (never evicts pinned)."""
+        evicted: list[dict[str, Any]] = []
+        while True:
+            non_pinned = [i for i, s in enumerate(sections) if not s.get("pinned")]
+            rendered = _render_memory_sections(preamble, sections)
+            if len(non_pinned) <= max_sections and len(rendered) <= max_chars:
+                break
+            candidates = [i for i in non_pinned if i != protected_idx]
+            if not candidates:
+                break
+            evict_i = candidates[0]
+            removed = sections.pop(evict_i)
+            removed["raw"] = _format_section_raw(removed)
+            evicted.append(removed)
+            if protected_idx is not None and evict_i < protected_idx:
+                protected_idx -= 1
+        return sections, evicted
+
+    def _archive_and_index_evicted(self, evicted_sections: list[dict[str, Any]]) -> None:
+        """Archive evicted MEMORY.md sections and best-effort index them into KB."""
+        if not evicted_sections:
+            return
+        ensure_dir(self.archive_dir)
+        month_str = datetime.now(UTC).strftime("%Y-%m")
+        archive_file = self.archive_dir / f"memory_evicted_{month_str}.md"
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        body = "\n\n---\n\n".join(s["raw"] for s in evicted_sections)
+        block = f"<!-- Evicted at {stamp} ({len(evicted_sections)} sections) -->\n\n{body}\n"
+        if archive_file.exists():
+            existing = archive_file.read_text(encoding="utf-8").rstrip()
+            archive_file.write_text(f"{existing}\n\n---\n\n{block}", encoding="utf-8")
+        else:
+            header = f"# Evicted MEMORY.md Sections ({month_str})\n\n"
+            archive_file.write_text(header + block, encoding="utf-8")
+        try:
+            from .knowledge_base import knowledge_base
+            knowledge_base.ingest_insights([s["raw"][:2000] for s in evicted_sections])
+        except Exception as e:
+            logger.debug(f"MemoryStore: KB index of evicted sections skipped: {e}")
+
+    def upsert_long_term(
+        self,
+        content: str,
+        topic_key: str | None = None,
+        pinned: bool = False,
+        max_sections: int = 25,
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        """Insert, update, or skip a topic-keyed section in MEMORY.md with hard caps."""
+        raw = (content or "").strip()
+        if not raw:
+            return {"status": "empty", "topic_key": None, "evicted": 0}
+
+        norm_explicit_arg = _normalize_topic_key(topic_key) if topic_key else ""
+        text_norm = raw.replace("\r\n", "\n")
+        if text_norm.startswith("## ") and not text_norm.startswith("### "):
+            lines = text_norm.splitlines()
+            parsed_pinned, parsed_key, in_title = _extract_heading_tags(lines[0])
+            in_body = _strip_separator_lines("\n".join(lines[1:])) if len(lines) > 1 else ""
+            has_explicit_key = bool(norm_explicit_arg or parsed_key)
+            in_key = norm_explicit_arg or parsed_key or _normalize_topic_key(in_title) or "general"
+            in_pinned = bool(pinned or parsed_pinned)
+        else:
+            non_empty_lines = [ln.strip() for ln in text_norm.splitlines() if ln.strip()]
+            first_line = non_empty_lines[0].lstrip("#").strip() if non_empty_lines else ""
+            in_title = first_line[:60].strip() if first_line else (norm_explicit_arg or "Untitled")
+            in_body = _strip_separator_lines(text_norm)
+            has_explicit_key = bool(norm_explicit_arg)
+            in_key = norm_explicit_arg or _normalize_topic_key(in_title) or "general"
+            in_pinned = bool(pinned)
+
+        incoming: dict[str, Any] = {
+            "topic_key": in_key,
+            "pinned": in_pinned,
+            "title": in_title,
+            "body": in_body,
+            "raw": "",
+        }
+        incoming["raw"] = _format_section_raw(incoming)
+        in_norm_body = _norm_text(in_body)
+        in_norm_title = _norm_text(in_title)
+
+        evicted_sections: list[dict[str, Any]] = []
+        result_status = "added"
+        result_key = in_key
+
+        with self._lock:
+            existing_text = self.memory_file.read_text(encoding="utf-8") if self.memory_file.exists() else ""
+            preamble, sections = _parse_memory_sections(existing_text)
+
+            # 1. Exact/normalized duplicate check against all existing sections
+            for ex in sections:
+                ex_norm_body = _norm_text(ex["body"])
+                if not in_norm_body or ex_norm_body != in_norm_body:
+                    continue
+                if in_pinned and not ex["pinned"]:
+                    continue
+                t_sim, _ = _section_similarity(in_title, in_body, ex["title"], ex["body"])
+                if (
+                    ex["topic_key"] == in_key
+                    or _norm_text(ex["title"]) == in_norm_title
+                    or t_sim >= 0.85
+                ):
+                    logger.info(f"MemoryStore: Skipped duplicate MEMORY.md section '{ex['topic_key']}'.")
+                    return {"status": "skipped_duplicate", "topic_key": ex["topic_key"], "evicted": 0}
+
+            # 2. Match target section for in-place update
+            match_idx: int | None = None
+            if has_explicit_key:
+                for i, ex in enumerate(sections):
+                    if ex["topic_key"] == in_key:
+                        match_idx = i
+                        break
+            else:
+                best_score = 0.0
+                for i, ex in enumerate(sections):
+                    if ex["pinned"]:
+                        continue
+                    t_sim, b_sim = _section_similarity(in_title, in_body, ex["title"], ex["body"])
+                    if t_sim >= 0.60 or b_sim >= 0.72:
+                        score = max(t_sim, b_sim)
+                        if score > best_score:
+                            best_score = score
+                            match_idx = i
+
+            if match_idx is not None:
+                ex = sections[match_idx]
+                updated_pinned = bool(ex["pinned"] or in_pinned)
+                kept_key = ex["topic_key"]
+                updated = {
+                    "topic_key": kept_key,
+                    "pinned": updated_pinned,
+                    "title": in_title,
+                    "body": in_body,
+                    "raw": "",
+                }
+                updated["raw"] = _format_section_raw(updated)
+                sections[match_idx] = updated
+                protected_idx = match_idx
+                result_status = "updated"
+                result_key = kept_key
+            else:
+                sections.append(incoming)
+                protected_idx = len(sections) - 1
+                result_status = "added"
+                result_key = in_key
+
+            # 3. Hard-cap eviction (oldest non-pinned first; never evict pinned or protected)
+            sections, evicted_sections = self._evict_sections(
+                preamble, sections, max_sections=max_sections, max_chars=max_chars, protected_idx=protected_idx
+            )
+            self.memory_file.write_text(_render_memory_sections(preamble, sections), encoding="utf-8")
+            self.invalidate_cache()
+
+        self._archive_and_index_evicted(evicted_sections)
+        return {"status": result_status, "topic_key": result_key, "evicted": len(evicted_sections)}
+
+    def compact_long_term_rules(
+        self, max_sections: int = 25, max_chars: int = 12000
+    ) -> dict[str, int]:
+        """Deduplicate non-pinned sections (keeping newer) and enforce hard caps."""
+        deduped = 0
+        evicted_sections: list[dict[str, Any]] = []
+        remaining = 0
+
+        with self._lock:
+            if not self.memory_file.exists():
+                return {"deduped": 0, "evicted": 0, "remaining": 0}
+
+            existing_text = self.memory_file.read_text(encoding="utf-8")
+            preamble, sections = _parse_memory_sections(existing_text)
+
+            kept_rev: list[dict[str, Any]] = []
+            for s in reversed(sections):
+                if s["pinned"]:
+                    kept_rev.append(s)
+                    continue
+                is_dup = False
+                s_norm_body = _norm_text(s["body"])
+                for k in kept_rev:
+                    k_norm_body = _norm_text(k["body"])
+                    if s_norm_body and s_norm_body == k_norm_body:
+                        is_dup = True
+                        break
+                    if k["pinned"]:
+                        continue
+                    if s["topic_key"] == k["topic_key"]:
+                        is_dup = True
+                        break
+                    t_sim, b_sim = _section_similarity(s["title"], s["body"], k["title"], k["body"])
+                    if t_sim >= 0.60 or b_sim >= 0.72:
+                        is_dup = True
+                        break
+                if is_dup:
+                    deduped += 1
+                else:
+                    kept_rev.append(s)
+
+            deduped_sections = list(reversed(kept_rev))
+            final_sections, evicted_sections = self._evict_sections(
+                preamble, deduped_sections, max_sections=max_sections, max_chars=max_chars, protected_idx=None
+            )
+            remaining = len(final_sections)
+            if deduped > 0 or evicted_sections:
+                self.memory_file.write_text(
+                    _render_memory_sections(preamble, final_sections), encoding="utf-8"
+                )
+                self.invalidate_cache()
+
+        self._archive_and_index_evicted(evicted_sections)
+        return {"deduped": deduped, "evicted": len(evicted_sections), "remaining": remaining}
+
+    def append_long_term(self, content: str, topic_key: str | None = None) -> bool:
+        """Upsert a section into MEMORY.md; returns True if added or updated."""
+        res = self.upsert_long_term(content, topic_key=topic_key)
+        return res["status"] in ("added", "updated")
 
     def read_user_profile(self) -> str:
         """Read resident user profile (USER.md)."""
@@ -145,31 +537,66 @@ class MemoryStore:
 
         return "\n\n".join(memories)
 
-    def get_memory_context(self) -> str:
-        """Get formatted memory context using in-memory snapshot cache for prefix caching."""
-        if not self._dirty_flag and self._cached_memory_context is not None:
+    def get_memory_context(self, max_total_chars: int = 20000) -> str:
+        """Get formatted memory context with independent per-section budgets.
+
+        Priority: USER.md (up to 4,000) > Today's Notes tail (up to 6,000) >
+        MEMORY.md head core principles + recent tail (remaining budget).
+        """
+        if max_total_chars == 20000 and not self._dirty_flag and self._cached_memory_context is not None:
             return self._cached_memory_context
 
         parts = []
+        used = 0
 
-        # 1. Long-term Agent Memory
-        long_term = self.read_long_term()
+        # 1. Resident User Profile (highest priority, never starved by MEMORY.md)
+        user_profile = self.read_user_profile().strip()
+        if user_profile:
+            user_budget = min(4000, max_total_chars)
+            if len(user_profile) > user_budget:
+                head_len = user_budget // 2
+                tail_len = max(0, user_budget - head_len - 40)
+                user_profile = (
+                    user_profile[:head_len]
+                    + "\n...[USER.md middle omitted]...\n"
+                    + user_profile[-tail_len:]
+                )
+            block = "## Resident User Profile & Directives (USER.md)\n" + user_profile
+            parts.append(block)
+            used += len(block)
+
+        # 2. Today's notes (preserve latest tail so recent verified findings survive)
+        today = self.read_today().strip()
+        if today:
+            today_budget = min(6000, max(0, max_total_chars - used - 2000))
+            if today_budget > 0:
+                if len(today) > today_budget:
+                    marker = "...[earlier today's notes omitted]...\n"
+                    keep = max(0, today_budget - len(marker))
+                    today = marker + today[-keep:] if keep > 0 else marker
+                block = "## Today's Notes\n" + today
+                parts.append(block)
+                used += len(block)
+
+        # 3. Long-term Agent Memory (preserve head core principles + recent tail)
+        long_term = self.read_long_term().strip()
         if long_term:
+            remaining = max(0, max_total_chars - used - 80)
+            mem_budget = remaining if remaining > 0 else min(len(long_term), 10000)
+            if len(long_term) > mem_budget and mem_budget > 200:
+                marker = "\n...\n[Middle historical memory omitted to preserve recent entries]\n...\n"
+                avail = mem_budget - len(marker)
+                head_len = min(2500, avail // 3)
+                tail_len = max(0, avail - head_len)
+                long_term = long_term[:head_len].rstrip() + marker + long_term[-tail_len:].lstrip()
+            elif len(long_term) > mem_budget:
+                long_term = long_term[-mem_budget:]
             parts.append("## Long-term Agent Memory (MEMORY.md)\n" + long_term)
 
-        # 2. Resident User Profile
-        user_profile = self.read_user_profile()
-        if user_profile:
-            parts.append("## Resident User Profile & Directives (USER.md)\n" + user_profile)
-
-        # 3. Today's notes
-        today = self.read_today()
-        if today:
-            parts.append("## Today's Notes\n" + today)
-
         compiled = "\n\n".join(parts) if parts else ""
-        self._cached_memory_context = compiled
-        self._dirty_flag = False
+        if max_total_chars == 20000:
+            self._cached_memory_context = compiled
+            self._dirty_flag = False
         return compiled
 
     def read_summary(self) -> str:
@@ -236,8 +663,9 @@ class MemoryStore:
 
     def archive_daily_note(self, file_path: Path) -> None:
         """Move a daily note to the archive directory."""
+        ensure_dir(self.archive_dir)
         archive_path = self.archive_dir / file_path.name
-        file_path.rename(archive_path)
+        file_path.replace(archive_path)
         logger.info(f"Archived daily note: {file_path.name} -> archive/")
 
     # ============================================================

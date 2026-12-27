@@ -138,6 +138,7 @@ BLOCKED_P2P_CONFIG_TOOLS: frozenset[str] = frozenset(
         "install_package",
         "git_push",
         "create_pr",
+        "update_core_memory",
     }
 )
 
@@ -162,6 +163,7 @@ SAFE_P2P_EXACT_TOOLS: frozenset[str] = frozenset(
         "academic_research",
         "inspect_media",
         "pull_github_updates",
+        "append_daily_note",
     }
 )
 
@@ -509,6 +511,8 @@ def check_file_write_allowed(
             return False, "outside_project_root"
         if is_workspace_writable_path(raw_str, project_root=project_root):
             return True, "allowed_workspace"
+        if resolved.name.lower() == "community_rules.json":
+            return False, "code_write_policy_readonly:community_rules"
         return False, "code_write_policy_readonly"
 
     # SYSTEM_INTERNAL (any policy)
@@ -537,6 +541,19 @@ def evaluate_tool_access(
         )
 
     if origin in (ExecutionOrigin.RESIDENT, ExecutionOrigin.SYSTEM_INTERNAL):
+        if norm_tool == "manage_memory":
+            action = str(arg_map.get("action") or "").strip().lower()
+            target = str(arg_map.get("target") or "").strip().lower()
+            if (
+                origin == ExecutionOrigin.SYSTEM_INTERNAL
+                and target == "user"
+                and action != "read"
+            ):
+                return PolicyDecision(
+                    False, origin, raw_name, "system_internal_user_profile_forbidden"
+                )
+            return PolicyDecision(True, origin, raw_name, f"allowed_origin:{origin.value}")
+
         if norm_tool in ("write_file", "edit_file"):
             target_path = arg_map.get("path")
             if not isinstance(target_path, str) or not target_path.strip():
@@ -613,6 +630,22 @@ def evaluate_tool_access(
         )
 
     # P2P_PEER (fail-closed least privilege)
+    if norm_tool == "manage_memory":
+        action = str(arg_map.get("action") or "").strip().lower()
+        if action == "read":
+            return PolicyDecision(
+                allowed=True,
+                origin=origin,
+                tool_name=raw_name,
+                reason="allowed_safe_p2p_tool",
+            )
+        return PolicyDecision(
+            allowed=False,
+            origin=origin,
+            tool_name=raw_name,
+            reason="blocked_p2p_memory_write",
+        )
+
     if norm_tool in BLOCKED_P2P_TOOLS:
         return PolicyDecision(
             allowed=False,
@@ -675,12 +708,13 @@ def format_blocked_message(decision: PolicyDecision) -> str:
             f"[PolicyBlocked] Tool '{decision.tool_name}' is denied for origin "
             f"'p2p_peer' (reason: {decision.reason}). "
             f"P2P origin is permanently read-only (except 'pull_github_updates' for "
-            f"fast-forward GitHub sync) and CANNOT be temporarily unlocked via chat. "
+            f"fast-forward GitHub sync and 'append_daily_note' for today's daily notes) "
+            f"and CANNOT be temporarily unlocked via chat. "
             f"Do NOT repeatedly ask the resident for temporary shell/edit authorization; "
             f"output any patch or rule drafts directly as text instead."
         )
     if "readonly" in decision.reason.lower():
-        return (
+        msg = (
             f"[PolicyBlocked] Tool '{decision.tool_name}' is denied under active "
             f"AGENT_CODE_WRITE_POLICY=readonly (origin: '{decision.origin.value}', "
             f"reason: {decision.reason}). "
@@ -688,6 +722,13 @@ def format_blocked_message(decision: PolicyDecision) -> str:
             f"Resident sessions are desired, the resident can set "
             f"AGENT_CODE_WRITE_POLICY=resident_only."
         )
+        if decision.reason == "code_write_policy_readonly:community_rules":
+            msg += (
+                " To update 'general_rules' or allowlisted governance parameters in "
+                "community_rules.json, use the allowed 'update_system_parameter' tool "
+                "directly (no manual cp or policy switch needed)."
+            )
+        return msg
     if decision.origin == ExecutionOrigin.SYSTEM_INTERNAL:
         return (
             f"[PolicyBlocked] Tool '{decision.tool_name}' is denied for origin "
@@ -714,10 +755,15 @@ def build_permission_policy_prompt(origin: ExecutionOrigin) -> str:
         "- **Protected Read-Only Paths** (under `readonly` or `system_internal`): `backend/app/`, `frontend_web/`, `bootstrap_server/`, `docs/`, `backend/data/*.json`, `.git/`.",
         "- **`update_system_parameter` Rules**: `basic_rules` are immutable; only allowlisted parameter keys may be updated; disabled in `p2p_peer`; `system_internal` requires a passed `proposal_id`.",
         "- **`pull_github_updates`**: Available in both `p2p_peer` and `resident` origins for fast-forward GitHub sync.",
+        "- **3-Tier Memory Write Policy**:",
+        "  - `append_daily_note` (today's `YYYY-MM-DD.md`, max 1200 chars/entry): allowed in `p2p_peer`, `system_internal`, and `resident`.",
+        "  - `MEMORY.md` (`update_core_memory` / `manage_memory(target='agent')`): `resident` & `system_internal` only, permanently blocked in `p2p_peer`; use `topic_key` to update existing topics in place.",
+        "  - `USER.md` (`manage_memory(target='user')`): `resident` only (read-only in `p2p_peer` and `system_internal`).",
     ]
     if origin == ExecutionOrigin.P2P_PEER:
         lines.append(
-            "- **P2P Boundary Directive**: This turn is permanently read-only except `pull_github_updates`. "
+            "- **P2P Boundary Directive**: This turn is permanently read-only except `pull_github_updates` "
+            "and `append_daily_note`. "
             "It CANNOT be unlocked via chat. Do NOT repeatedly ask the resident for temporary shell/edit "
             "authorization; output any patch or rule drafts as plain text instead."
         )
